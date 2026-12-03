@@ -91,7 +91,7 @@ public class RowCache {
    * cached, so a row larger than the cache would be cloned on every miss and evicted right away.
    * The eviction policy also ignores sizes, so a large row could evict many small rows at once.
    */
-  static final int MAX_ROW_SIZE_DIVISOR = 100;
+  public static final int MAX_ROW_SIZE_DIVISOR = 100;
   /**
    * The minimum interval between the logs about rows too large for the row cache. A row that is too
    * large is never cached, so every Get of the row would log if the logs were not limited.
@@ -431,12 +431,14 @@ public class RowCache {
   /**
    * Returns the number of rows that were not cached because they were too large for the row cache.
    */
-  long getTooLargeRowCount() {
+  public long getTooLargeRowCount() {
     return tooLargeRowCount.sum();
   }
 
-  // For testing only
-  long getMaxRowSize() {
+  /**
+   * Returns the largest serialized size of a row that the row cache caches.
+   */
+  public long getMaxRowSize() {
     return maxRowSize;
   }
 
@@ -476,23 +478,35 @@ public class RowCache {
     }
   }
 
-  long getHitCount() {
+  /**
+   * Returns whether the row cache is enabled on this region server, that is, whether row.cache.size
+   * is greater than zero. A table must also enable the row cache for its rows to be cached.
+   */
+  public boolean isEnabled() {
+    return enabledByConf;
+  }
+
+  public long getHitCount() {
     return hitCount.sum();
   }
 
-  long getMissCount() {
+  public long getMissCount() {
     return missCount.sum();
   }
 
-  long getSize() {
+  public long getSize() {
     return rowCacheStrategy.getSize();
   }
 
-  long getCount() {
+  public long getMaxSize() {
+    return rowCacheStrategy.getMaxSize();
+  }
+
+  public long getCount() {
     return rowCacheStrategy.getCount();
   }
 
-  long getEvictedRowCount() {
+  public long getEvictedRowCount() {
     return rowCacheStrategy.getEvictedRowCount();
   }
 
