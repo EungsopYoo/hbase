@@ -82,11 +82,19 @@ public class RowCache {
    */
   private final AtomicLong rowCacheSeqNumGenerator = new AtomicLong();
 
+  /**
+   * A row may take at most 1/MAX_ROW_SIZE_DIVISOR of the row cache. A row is cloned before it is
+   * cached, so a row larger than the cache would be cloned on every miss and evicted right away.
+   * The eviction policy also ignores sizes, so a large row could evict many small rows at once.
+   */
+  static final int MAX_ROW_SIZE_DIVISOR = 100;
+
   private final boolean enabledByConf;
   private final RowCacheStrategy rowCacheStrategy;
   // A Get that finds a row whose cell has expired reads the region, so it is counted as a miss
   private final LongAdder hitCount = new LongAdder();
   private final LongAdder missCount = new LongAdder();
+  private final long maxRowSize;
 
   /**
    * A row of a region, without the row cache sequence number.
@@ -132,6 +140,7 @@ public class RowCache {
       conf.getClass(HConstants.ROW_CACHE_STRATEGY_CLASS_KEY, TinyLfuRowCacheStrategy.class,
         RowCacheStrategy.class);
     rowCacheStrategy = ReflectionUtils.newInstance(strategyClass, conf);
+    maxRowSize = rowCacheStrategy.getMaxSize() / MAX_ROW_SIZE_DIVISOR;
   }
 
   /**
@@ -345,6 +354,10 @@ public class RowCache {
       // an empty row.
       return;
     }
+    if (!fitsInCache(results)) {
+      // Do not clone a row that is too large for the row cache
+      return;
+    }
     RowCells rowCells;
     try {
       rowCells = new RowCells(results);
@@ -359,6 +372,26 @@ public class RowCache {
       }
       return null;
     });
+  }
+
+  /**
+   * Returns whether the serialized size of the cells is within the size limit of a cached row. The
+   * size is computed before cloning the cells, so a row that is too large is not copied at all.
+   */
+  private boolean fitsInCache(List<Cell> cells) {
+    long size = 0;
+    for (Cell cell : cells) {
+      size += cell.getSerializedSize();
+      if (size > maxRowSize) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // For testing only
+  long getMaxRowSize() {
+    return maxRowSize;
   }
 
   /**

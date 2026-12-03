@@ -18,9 +18,11 @@
 package org.apache.hadoop.hbase.regionserver;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -31,6 +33,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.KeyValueTestUtil;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Append;
@@ -46,9 +49,11 @@ import org.apache.hadoop.hbase.client.RegionInfo;
 import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.io.hfile.BlockCache;
+import org.apache.hadoop.hbase.io.util.MemorySizeUtil;
 import org.apache.hadoop.hbase.ipc.RpcCallContext;
 import org.apache.hadoop.hbase.testclassification.RegionServerTests;
 import org.apache.hadoop.hbase.testclassification.SmallTests;
+import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
@@ -403,5 +408,51 @@ public class TestRowCacheWithMock {
     rowCache.removeRowLevelBarrier(keyBefore);
     rowCache.cache(List.of(KeyValueTestUtil.create("row", "CF", "q1", 1, "v1")), keyAfter, token);
     assertNull(rowCache.getRow(keyAfter));
+  }
+
+  @Test
+  public void testRowLargerThanLimitIsNotCached() {
+    Configuration conf = HBaseConfiguration.create();
+    conf.setFloat(HConstants.ROW_CACHE_SIZE_KEY, 0.01f);
+    RowCache rowCache = new RowCache(conf);
+    long maxRowSize = rowCache.getMaxRowSize();
+    // The limit is a share of the row cache size
+    assertTrue(maxRowSize > 0);
+    assertEquals(MemorySizeUtil.getRowCacheSize(conf) / RowCache.MAX_ROW_SIZE_DIVISOR, maxRowSize);
+    RegionInfo regionInfo = Mockito.mock(RegionInfo.class);
+    Mockito.when(regionInfo.getEncodedName()).thenReturn("region1");
+    HRegion region = Mockito.mock(HRegion.class);
+    Mockito.when(region.getRegionInfo()).thenReturn(regionInfo);
+
+    // The limit applies to the whole row, so each row is split into two cells
+    assertTrue(cacheRow(rowCache, region, "atLimit", maxRowSize));
+    assertFalse(cacheRow(rowCache, region, "overLimit", maxRowSize + 1));
+  }
+
+  /**
+   * Caches a row of two cells whose serialized sizes add up to the given size, and returns whether
+   * the row cache holds the row.
+   */
+  private static boolean cacheRow(RowCache rowCache, HRegion region, String row, long size) {
+    byte[] rowKey = Bytes.toBytes(row);
+    byte[] family = Bytes.toBytes("CF");
+    long emptyCellSize =
+      new KeyValue(rowKey, family, Bytes.toBytes("q1"), 1, new byte[0]).getSerializedSize();
+    int firstValueLength = (int) (size / 2 - emptyCellSize);
+    int secondValueLength = (int) (size - size / 2 - emptyCellSize);
+    List<Cell> cells =
+      List.of(new KeyValue(rowKey, family, Bytes.toBytes("q1"), 1, new byte[firstValueLength]),
+        new KeyValue(rowKey, family, Bytes.toBytes("q2"), 1, new byte[secondValueLength]));
+    assertEquals(size, cells.stream().mapToLong(Cell::getSerializedSize).sum());
+
+    RowCacheKey key = new RowCacheKey(region, rowKey);
+    Object token = rowCache.startLoad(key);
+    assertNotNull(token);
+    try {
+      rowCache.cache(cells, key, token);
+    } finally {
+      rowCache.endLoad(key, token);
+    }
+    return rowCache.getRow(key) != null;
   }
 }
