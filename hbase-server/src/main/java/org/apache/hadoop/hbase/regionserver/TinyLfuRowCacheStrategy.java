@@ -27,6 +27,7 @@ import java.util.OptionalLong;
 import java.util.concurrent.atomic.LongAdder;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.io.util.MemorySizeUtil;
+import org.apache.hadoop.hbase.util.ClassSize;
 import org.checkerframework.checker.nullness.qual.NonNull;
 
 @org.apache.yetus.audience.InterfaceAudience.Private
@@ -55,11 +56,18 @@ public class TinyLfuRowCacheStrategy implements RowCacheStrategy {
       return;
     }
 
-    cache =
-      Caffeine.newBuilder().maximumWeight(maxSizeBytes).removalListener(new EvictionListener())
-        .weigher((RowCacheKey key,
-          RowCells value) -> (int) Math.min(key.heapSize() + value.heapSize(), Integer.MAX_VALUE))
-        .build();
+    cache = Caffeine.newBuilder().maximumWeight(maxSizeBytes)
+      .removalListener(new EvictionListener()).weigher((RowCacheKey key,
+        RowCells value) -> (int) Math.min(entryHeapSize(key, value), Integer.MAX_VALUE))
+      .build();
+  }
+
+  /**
+   * Returns the heap size of a cache entry. Caffeine keeps the entries in a ConcurrentHashMap, so
+   * the overhead of a map entry is counted in addition to the key and the value.
+   */
+  static long entryHeapSize(RowCacheKey key, RowCells value) {
+    return key.heapSize() + value.heapSize() + ClassSize.CONCURRENT_HASHMAP_ENTRY;
   }
 
   @Override
