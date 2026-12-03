@@ -1266,6 +1266,11 @@ class MetricsRegionServerWrapperImpl implements MetricsRegionServerWrapper {
   }
 
   @Override
+  public long getRowCacheTooLargeRowCount() {
+    return this.rowCache != null ? this.rowCache.getTooLargeRowCount() : 0L;
+  }
+
+  @Override
   public long getByteBuffAllocatorHeapAllocationBytes() {
     return ByteBuffAllocator.getHeapAllocationBytes(allocator, ByteBuffAllocator.HEAP);
   }
