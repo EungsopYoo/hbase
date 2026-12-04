@@ -99,6 +99,8 @@ public class TestRSStatusPageWithRowCache {
       }
       // A row too large for the row cache misses and is counted instead of cached
       table.get(new Get(largeRow));
+      // A Get of a subset of the columns is not served by the row cache
+      table.get(new Get(ROW).addColumn(CF, Bytes.toBytes("q")));
     }
 
     // The hit and miss counts differ so that the assertions tell them apart
@@ -109,14 +111,16 @@ public class TestRSStatusPageWithRowCache {
     assertTrue(page.contains("<td>Misses</td><td>2</td>"), page);
     assertTrue(page.contains("<td>AllTimeHitRatio</td><td>60.00%</td>"), page);
     assertTrue(page.contains("<td>EvictedRows</td><td>0</td>"), page);
+    assertTrue(page.contains("<td>UncacheableGets</td><td>1</td>"), page);
 
-    // A mutation of the cached row evicts it
+    // A mutation of the cached row invalidates it
     try (Table table = UTIL.getConnection().getTable(TABLE_NAME)) {
       table.put(new Put(ROW).addColumn(CF, Bytes.toBytes("q"), Bytes.toBytes("v2")));
     }
     page = getRowCacheTab();
     assertTrue(page.contains("<td>Count</td><td>0</td>"), page);
-    assertTrue(page.contains("<td>EvictedRows</td><td>1</td>"), page);
+    assertTrue(page.contains("<td>InvalidatedRows</td><td>1</td>"), page);
+    assertTrue(page.contains("<td>EvictedRows</td><td>0</td>"), page);
   }
 
   /**

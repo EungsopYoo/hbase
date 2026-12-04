@@ -685,6 +685,10 @@ public interface MetricsRegionServerWrapper {
 
   long getRowCacheEvictedRowCount();
 
+  long getRowCacheInvalidatedRowCount();
+
+  long getRowCacheUncacheableGetCount();
+
   long getRowCacheTooLargeRowCount();
 
   long getTotalRowActionRequestCount();

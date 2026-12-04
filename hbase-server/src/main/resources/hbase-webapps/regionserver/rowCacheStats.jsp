@@ -56,7 +56,12 @@
   <tr>
     <td>Evicted Rows</td>
     <td><%= String.format("%,d", rowCache.getEvictedRowCount()) %></td>
-    <td>The total number of rows evicted</td>
+    <td>The number of rows evicted because the row cache was full</td>
+  </tr>
+  <tr>
+    <td>Invalidated Rows</td>
+    <td><%= String.format("%,d", rowCache.getInvalidatedRowCount()) %></td>
+    <td>The number of rows removed by mutations of the rows, by closing their regions or because their cells expired</td>
   </tr>
   <tr>
     <td>Too Large Rows</td>
@@ -74,6 +79,11 @@
     <td>Misses</td>
     <td><%= String.format("%,d", missCount) %></td>
     <td>The number of requests that were cache misses</td>
+  </tr>
+  <tr>
+    <td>Uncacheable Gets</td>
+    <td><%= String.format("%,d", rowCache.getUncacheableGetCount()) %></td>
+    <td>The number of Gets not served by the row cache because of their conditions, such as a filter or a subset of the columns, although their tables enable the row cache</td>
   </tr>
   <tr>
     <td>All Time Hit Ratio</td>
