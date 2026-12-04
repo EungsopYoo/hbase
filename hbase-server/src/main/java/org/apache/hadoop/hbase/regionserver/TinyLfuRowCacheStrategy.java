@@ -36,15 +36,17 @@ public class TinyLfuRowCacheStrategy implements RowCacheStrategy {
     implements RemovalListener<@NonNull RowCacheKey, @NonNull RowCells> {
     @Override
     public void onRemoval(RowCacheKey key, RowCells value, @NonNull RemovalCause cause) {
-      evictedRowCount.increment();
+      // Evictions for size are counted by the cache statistics, and a replaced row is still cached
+      if (cause == RemovalCause.EXPLICIT) {
+        invalidatedRowCount.increment();
+      }
     }
   }
 
   private final Cache<@NonNull RowCacheKey, RowCells> cache;
 
-  // Cache.stats().evictionCount() does not count explicit removals, so we maintain our own counter
-  // that also counts rows invalidated by mutations.
-  private final LongAdder evictedRowCount = new LongAdder();
+  // Cache.stats().evictionCount() does not count explicit removals, so count them separately
+  private final LongAdder invalidatedRowCount = new LongAdder();
 
   public TinyLfuRowCacheStrategy(Configuration conf) {
     this(MemorySizeUtil.getRowCacheSize(conf));
@@ -56,10 +58,11 @@ public class TinyLfuRowCacheStrategy implements RowCacheStrategy {
       return;
     }
 
-    cache = Caffeine.newBuilder().maximumWeight(maxSizeBytes)
-      .removalListener(new EvictionListener()).weigher((RowCacheKey key,
-        RowCells value) -> (int) Math.min(entryHeapSize(key, value), Integer.MAX_VALUE))
-      .build();
+    cache =
+      Caffeine.newBuilder().maximumWeight(maxSizeBytes).removalListener(new EvictionListener())
+        .weigher((RowCacheKey key,
+          RowCells value) -> (int) Math.min(entryHeapSize(key, value), Integer.MAX_VALUE))
+        .recordStats().build();
   }
 
   /**
@@ -92,7 +95,12 @@ public class TinyLfuRowCacheStrategy implements RowCacheStrategy {
 
   @Override
   public long getEvictedRowCount() {
-    return evictedRowCount.sum();
+    return cache.stats().evictionCount();
+  }
+
+  @Override
+  public long getInvalidatedRowCount() {
+    return invalidatedRowCount.sum();
   }
 
   @Override

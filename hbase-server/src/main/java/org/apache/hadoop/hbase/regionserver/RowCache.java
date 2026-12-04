@@ -91,7 +91,7 @@ public class RowCache {
    * cached, so a row larger than the cache would be cloned on every miss and evicted right away.
    * The eviction policy also ignores sizes, so a large row could evict many small rows at once.
    */
-  static final int MAX_ROW_SIZE_DIVISOR = 100;
+  public static final int MAX_ROW_SIZE_DIVISOR = 100;
   /**
    * The minimum interval between the logs about rows too large for the row cache. A row that is too
    * large is never cached, so every Get of the row would log if the logs were not limited.
@@ -103,6 +103,7 @@ public class RowCache {
   // A Get that finds a row whose cell has expired reads the region, so it is counted as a miss
   private final LongAdder hitCount = new LongAdder();
   private final LongAdder missCount = new LongAdder();
+  private final LongAdder uncacheableGetCount = new LongAdder();
   private final long maxRowSize;
   private final LongAdder tooLargeRowCount = new LongAdder();
   private final AtomicLong nextTooLargeRowLogTime = new AtomicLong();
@@ -239,6 +240,18 @@ public class RowCache {
     rowCacheStrategy.evictRowsByRegion(encodedRegionName);
   }
 
+  /**
+   * Returns whether the row cache applies to the region, that is, whether both the region server
+   * and the table enable it.
+   */
+  boolean isEnabledFor(Region region) {
+    return enabledByConf && region.isRowCacheEnabled();
+  }
+
+  void countUncacheableGet() {
+    uncacheableGetCount.increment();
+  }
+
   // @formatter:off
   /**
    * Row cache is only enabled when the following conditions are met:
@@ -264,13 +277,12 @@ public class RowCache {
    */
   // @formatter:on
   boolean canCacheRow(Get get, Region region) {
-    return enabledByConf && region.isRowCacheEnabled() && get.getCacheBlocks()
-      && get.getFilter() == null && isRetrieveAllCells(get, region) && isDefaultTtl(region)
-      && get.getAttributesMap().isEmpty() && !get.isCheckExistenceOnly()
-      && get.getColumnFamilyTimeRange().isEmpty() && get.getConsistency() == Consistency.STRONG
-      && get.getMaxResultsPerColumnFamily() == -1 && get.getMaxVersions() == 1
-      && get.getReplicaId() == -1 && get.getRowOffsetPerColumnFamily() == 0
-      && get.getTimeRange().isAllTime();
+    return isEnabledFor(region) && get.getCacheBlocks() && get.getFilter() == null
+      && isRetrieveAllCells(get, region) && isDefaultTtl(region) && get.getAttributesMap().isEmpty()
+      && !get.isCheckExistenceOnly() && get.getColumnFamilyTimeRange().isEmpty()
+      && get.getConsistency() == Consistency.STRONG && get.getMaxResultsPerColumnFamily() == -1
+      && get.getMaxVersions() == 1 && get.getReplicaId() == -1
+      && get.getRowOffsetPerColumnFamily() == 0 && get.getTimeRange().isAllTime();
   }
 
   private static boolean isRetrieveAllCells(Get get, Region region) {
@@ -431,12 +443,14 @@ public class RowCache {
   /**
    * Returns the number of rows that were not cached because they were too large for the row cache.
    */
-  long getTooLargeRowCount() {
+  public long getTooLargeRowCount() {
     return tooLargeRowCount.sum();
   }
 
-  // For testing only
-  long getMaxRowSize() {
+  /**
+   * Returns the largest serialized size of a row that the row cache caches.
+   */
+  public long getMaxRowSize() {
     return maxRowSize;
   }
 
@@ -476,24 +490,48 @@ public class RowCache {
     }
   }
 
-  long getHitCount() {
+  /**
+   * Returns whether the row cache is enabled on this region server, that is, whether row.cache.size
+   * is greater than zero. A table must also enable the row cache for its rows to be cached.
+   */
+  public boolean isEnabled() {
+    return enabledByConf;
+  }
+
+  public long getHitCount() {
     return hitCount.sum();
   }
 
-  long getMissCount() {
+  public long getMissCount() {
     return missCount.sum();
   }
 
-  long getSize() {
+  public long getSize() {
     return rowCacheStrategy.getSize();
   }
 
-  long getCount() {
+  public long getMaxSize() {
+    return rowCacheStrategy.getMaxSize();
+  }
+
+  public long getCount() {
     return rowCacheStrategy.getCount();
   }
 
-  long getEvictedRowCount() {
+  public long getEvictedRowCount() {
     return rowCacheStrategy.getEvictedRowCount();
+  }
+
+  public long getInvalidatedRowCount() {
+    return rowCacheStrategy.getInvalidatedRowCount();
+  }
+
+  /**
+   * Returns the number of Gets that the row cache did not serve because of their conditions, such
+   * as a filter or a subset of the columns, although their tables enable the row cache.
+   */
+  public long getUncacheableGetCount() {
+    return uncacheableGetCount.sum();
   }
 
   // For testing only
