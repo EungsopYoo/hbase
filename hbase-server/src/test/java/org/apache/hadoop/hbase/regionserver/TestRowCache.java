@@ -22,6 +22,7 @@ import static org.apache.hadoop.hbase.HConstants.ROW_CACHE_SIZE_KEY;
 import static org.apache.hadoop.hbase.regionserver.MetricsRegionServerSource.ROW_CACHE_EVICTED_ROW_COUNT;
 import static org.apache.hadoop.hbase.regionserver.MetricsRegionServerSource.ROW_CACHE_HIT_COUNT;
 import static org.apache.hadoop.hbase.regionserver.MetricsRegionServerSource.ROW_CACHE_MISS_COUNT;
+import static org.apache.hadoop.hbase.regionserver.MetricsRegionServerSource.ROW_CACHE_TOO_LARGE_ROW_COUNT;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -176,6 +177,25 @@ public class TestRowCache {
 
   private static void recomputeMetrics() {
     regionServerMetrics.getRegionServerWrapper().forceRecompute();
+  }
+
+  @Test
+  public void testTooLargeRowIsNotCached() throws IOException {
+    byte[] rowKey = "row".getBytes();
+    byte[] value = new byte[(int) rowCache.getMaxRowSize() + 1];
+    table.put(new Put(rowKey).addColumn(CF1, Q1, value));
+    admin.flush(tableName);
+    recomputeMetrics();
+    setCounterBase(ROW_CACHE_TOO_LARGE_ROW_COUNT,
+      metricsHelper.getCounter(ROW_CACHE_TOO_LARGE_ROW_COUNT, serverSource));
+
+    // Every Get of the row reads it from the store files, since the row is never cached
+    for (int i = 0; i < 2; i++) {
+      assertArrayEquals(value, table.get(new Get(rowKey)).getValue(CF1, Q1));
+    }
+    assertNull(rowCache.getRow(new RowCacheKey(region, rowKey)));
+    recomputeMetrics();
+    assertCounterDiff(ROW_CACHE_TOO_LARGE_ROW_COUNT, 2);
   }
 
   @Test

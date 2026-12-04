@@ -37,6 +37,8 @@ import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Mutation;
 import org.apache.hadoop.hbase.util.EnvironmentEdgeManager;
 import org.apache.hadoop.hbase.util.ReflectionUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Facade for row-level caching in the RegionServer.
@@ -60,6 +62,8 @@ import org.apache.hadoop.hbase.util.ReflectionUtils;
  */
 @org.apache.yetus.audience.InterfaceAudience.Private
 public class RowCache {
+  private static final Logger LOG = LoggerFactory.getLogger(RowCache.class);
+
   /**
    * A barrier that prevents the row cache from being populated during row mutations. It is
    * implemented as a counter to address issues that arise when the same row is mutated
@@ -82,11 +86,27 @@ public class RowCache {
    */
   private final AtomicLong rowCacheSeqNumGenerator = new AtomicLong();
 
+  /**
+   * A row may take at most 1/MAX_ROW_SIZE_DIVISOR of the row cache. A row is cloned before it is
+   * cached, so a row larger than the cache would be cloned on every miss and evicted right away.
+   * The eviction policy also ignores sizes, so a large row could evict many small rows at once.
+   */
+  static final int MAX_ROW_SIZE_DIVISOR = 100;
+  /**
+   * The minimum interval between the logs about rows too large for the row cache. A row that is too
+   * large is never cached, so every Get of the row would log if the logs were not limited.
+   */
+  static final long TOO_LARGE_ROW_LOG_INTERVAL_MS = 60_000;
+
   private final boolean enabledByConf;
   private final RowCacheStrategy rowCacheStrategy;
   // A Get that finds a row whose cell has expired reads the region, so it is counted as a miss
   private final LongAdder hitCount = new LongAdder();
   private final LongAdder missCount = new LongAdder();
+  private final long maxRowSize;
+  private final LongAdder tooLargeRowCount = new LongAdder();
+  private final AtomicLong nextTooLargeRowLogTime = new AtomicLong();
+  private volatile long tooLargeRowCountAtLastLog;
 
   /**
    * A row of a region, without the row cache sequence number.
@@ -132,6 +152,7 @@ public class RowCache {
       conf.getClass(HConstants.ROW_CACHE_STRATEGY_CLASS_KEY, TinyLfuRowCacheStrategy.class,
         RowCacheStrategy.class);
     rowCacheStrategy = ReflectionUtils.newInstance(strategyClass, conf);
+    maxRowSize = rowCacheStrategy.getMaxSize() / MAX_ROW_SIZE_DIVISOR;
   }
 
   /**
@@ -345,6 +366,12 @@ public class RowCache {
       // an empty row.
       return;
     }
+    if (!fitsInCache(results)) {
+      // Do not clone a row that is too large for the row cache
+      tooLargeRowCount.increment();
+      logTooLargeRow(key, results);
+      return;
+    }
     RowCells rowCells;
     try {
       rowCells = new RowCells(results);
@@ -359,6 +386,58 @@ public class RowCache {
       }
       return null;
     });
+  }
+
+  /**
+   * Returns whether the serialized size of the cells is within the size limit of a cached row. The
+   * size is computed before cloning the cells, so a row that is too large is not copied at all.
+   */
+  private boolean fitsInCache(List<Cell> cells) {
+    long size = 0;
+    for (Cell cell : cells) {
+      size += cell.getSerializedSize();
+      if (size > maxRowSize) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Logs the rows that were too large for the row cache, at most once in
+   * {@link #TOO_LARGE_ROW_LOG_INTERVAL_MS}. Only the thread that moves the next log time logs.
+   */
+  private void logTooLargeRow(RowCacheKey key, List<Cell> cells) {
+    long now = EnvironmentEdgeManager.currentTime();
+    long next = nextTooLargeRowLogTime.get();
+    if (
+      now < next || !nextTooLargeRowLogTime.compareAndSet(next, now + TOO_LARGE_ROW_LOG_INTERVAL_MS)
+    ) {
+      return;
+    }
+    long count = tooLargeRowCount.sum();
+    long skipped = count - tooLargeRowCountAtLastLog;
+    tooLargeRowCountAtLastLog = count;
+    long size = 0;
+    for (Cell cell : cells) {
+      size += cell.getSerializedSize();
+    }
+    LOG.warn(
+      "Did not cache {} rows larger than {} bytes (1/{} of the row cache) since the last log;"
+        + " the last one was {} bytes in region {}",
+      skipped, maxRowSize, MAX_ROW_SIZE_DIVISOR, size, key.getEncodedRegionName());
+  }
+
+  /**
+   * Returns the number of rows that were not cached because they were too large for the row cache.
+   */
+  long getTooLargeRowCount() {
+    return tooLargeRowCount.sum();
+  }
+
+  // For testing only
+  long getMaxRowSize() {
+    return maxRowSize;
   }
 
   /**
