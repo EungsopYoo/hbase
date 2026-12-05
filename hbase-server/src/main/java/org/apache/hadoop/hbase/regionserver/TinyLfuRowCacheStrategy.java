@@ -20,8 +20,6 @@ package org.apache.hadoop.hbase.regionserver;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Policy;
-import com.github.benmanes.caffeine.cache.RemovalCause;
-import com.github.benmanes.caffeine.cache.RemovalListener;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.LongAdder;
@@ -32,20 +30,11 @@ import org.checkerframework.checker.nullness.qual.NonNull;
 
 @org.apache.yetus.audience.InterfaceAudience.Private
 public class TinyLfuRowCacheStrategy implements RowCacheStrategy {
-  private final class EvictionListener
-    implements RemovalListener<@NonNull RowCacheKey, @NonNull RowCells> {
-    @Override
-    public void onRemoval(RowCacheKey key, RowCells value, @NonNull RemovalCause cause) {
-      // Evictions for size are counted by the cache statistics, and a replaced row is still cached
-      if (cause == RemovalCause.EXPLICIT) {
-        invalidatedRowCount.increment();
-      }
-    }
-  }
-
   private final Cache<@NonNull RowCacheKey, RowCells> cache;
 
-  // Cache.stats().evictionCount() does not count explicit removals, so count them separately
+  // Cache.stats().evictionCount() does not count explicit removals, so count them separately. They
+  // are counted where the rows are removed rather than by a removal listener: Caffeine hands every
+  // notification to its executor, which slows down each mutation that invalidates a cached row.
   private final LongAdder invalidatedRowCount = new LongAdder();
 
   public TinyLfuRowCacheStrategy(Configuration conf) {
@@ -58,11 +47,10 @@ public class TinyLfuRowCacheStrategy implements RowCacheStrategy {
       return;
     }
 
-    cache =
-      Caffeine.newBuilder().maximumWeight(maxSizeBytes).removalListener(new EvictionListener())
-        .weigher((RowCacheKey key,
-          RowCells value) -> (int) Math.min(entryHeapSize(key, value), Integer.MAX_VALUE))
-        .recordStats().build();
+    cache = Caffeine.newBuilder().maximumWeight(maxSizeBytes)
+      .weigher((RowCacheKey key,
+        RowCells value) -> (int) Math.min(entryHeapSize(key, value), Integer.MAX_VALUE))
+      .recordStats().build();
   }
 
   /**
@@ -80,12 +68,18 @@ public class TinyLfuRowCacheStrategy implements RowCacheStrategy {
 
   @Override
   public void evictRow(RowCacheKey key) {
-    cache.asMap().remove(key);
+    if (cache.asMap().remove(key) != null) {
+      invalidatedRowCount.increment();
+    }
   }
 
   @Override
   public void evictRowsByRegion(String encodedRegionName) {
-    cache.asMap().keySet().removeIf(key -> key.isSameRegion(encodedRegionName));
+    for (RowCacheKey key : cache.asMap().keySet()) {
+      if (key.isSameRegion(encodedRegionName)) {
+        evictRow(key);
+      }
+    }
   }
 
   @Override

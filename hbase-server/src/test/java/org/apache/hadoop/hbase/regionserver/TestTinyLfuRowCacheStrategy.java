@@ -42,21 +42,20 @@ public class TestTinyLfuRowCacheStrategy {
   @Test
   public void testEvictionsAndInvalidationsAreCountedSeparately() throws Exception {
     Configuration conf = HBaseConfiguration.create();
-    conf.setFloat(HConstants.ROW_CACHE_SIZE_KEY, 0.01f);
-    TinyLfuRowCacheStrategy strategy = new TinyLfuRowCacheStrategy(conf);
-    HRegion region = Mockito.mock(HRegion.class);
-    RegionInfo regionInfo = Mockito.mock(RegionInfo.class);
-    Mockito.when(regionInfo.getEncodedName()).thenReturn("region");
-    Mockito.when(region.getRegionInfo()).thenReturn(regionInfo);
+    TinyLfuRowCacheStrategy strategy = newStrategy(conf);
+    HRegion region = region("region");
 
     // A replaced row is still cached, so it is neither evicted nor invalidated
     RowCacheKey key = new RowCacheKey(region, Bytes.toBytes("row"));
     strategy.cacheRow(key, row("row", 100));
     strategy.cacheRow(key, row("row", 100));
-    // Removing the row explicitly invalidates it. The cache notifies the removals asynchronously.
+    // Removing the row explicitly invalidates it, and the count is updated before evictRow returns
     strategy.evictRow(key);
-    Waiter.waitFor(conf, 10_000, () -> strategy.getInvalidatedRowCount() == 1);
+    assertEquals(1, strategy.getInvalidatedRowCount());
     assertEquals(0, strategy.getEvictedRowCount());
+    // Removing a row that is not cached invalidates nothing
+    strategy.evictRow(key);
+    assertEquals(1, strategy.getInvalidatedRowCount());
 
     // Rows that do not fit in the cache evict others because the cache is full
     int rowSize = (int) (strategy.getMaxSize() / 10);
@@ -66,6 +65,37 @@ public class TestTinyLfuRowCacheStrategy {
     Waiter.waitFor(conf, 10_000, () -> strategy.getEvictedRowCount() > 0);
     assertTrue(strategy.getCount() < 30);
     assertEquals(1, strategy.getInvalidatedRowCount());
+  }
+
+  @Test
+  public void testEvictRowsByRegionCountsTheRowsOfTheRegion() throws Exception {
+    TinyLfuRowCacheStrategy strategy = newStrategy(HBaseConfiguration.create());
+    HRegion closing = region("closing");
+    HRegion other = region("other");
+    for (int i = 0; i < 3; i++) {
+      strategy.cacheRow(new RowCacheKey(closing, Bytes.toBytes("row" + i)), row("row" + i, 100));
+    }
+    RowCacheKey otherKey = new RowCacheKey(other, Bytes.toBytes("row"));
+    strategy.cacheRow(otherKey, row("row", 100));
+
+    strategy.evictRowsByRegion("closing");
+
+    assertEquals(3, strategy.getInvalidatedRowCount());
+    assertEquals(1, strategy.getCount());
+    assertNotNull(strategy.getRow(otherKey, true));
+  }
+
+  private static TinyLfuRowCacheStrategy newStrategy(Configuration conf) {
+    conf.setFloat(HConstants.ROW_CACHE_SIZE_KEY, 0.01f);
+    return new TinyLfuRowCacheStrategy(conf);
+  }
+
+  private static HRegion region(String encodedName) {
+    HRegion region = Mockito.mock(HRegion.class);
+    RegionInfo regionInfo = Mockito.mock(RegionInfo.class);
+    Mockito.when(regionInfo.getEncodedName()).thenReturn(encodedName);
+    Mockito.when(region.getRegionInfo()).thenReturn(regionInfo);
+    return region;
   }
 
   private static RowCells row(String row, int valueLength) throws CloneNotSupportedException {
