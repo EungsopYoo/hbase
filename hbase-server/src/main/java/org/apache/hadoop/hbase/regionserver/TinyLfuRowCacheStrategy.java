@@ -33,8 +33,8 @@ public class TinyLfuRowCacheStrategy implements RowCacheStrategy {
   private final Cache<@NonNull RowCacheKey, RowCells> cache;
 
   // Cache.stats().evictionCount() does not count explicit removals, so count them separately. They
-  // are counted where the rows are removed rather than by a removal listener: Caffeine hands every
-  // notification to its executor, which slows down each mutation that invalidates a cached row.
+  // are counted where the rows are removed rather than by a removal listener, so the count is up to
+  // date when evictRow returns.
   private final LongAdder invalidatedRowCount = new LongAdder();
 
   public TinyLfuRowCacheStrategy(Configuration conf) {
@@ -42,12 +42,15 @@ public class TinyLfuRowCacheStrategy implements RowCacheStrategy {
   }
 
   private TinyLfuRowCacheStrategy(long maxSizeBytes) {
+    // Run Caffeine's maintenance (draining its buffers and evicting) on the calling thread. The
+    // default executor, ForkJoinPool.commonPool(), costs a task submission after most writes and
+    // removals, which takes longer than the maintenance itself. HBASE-29670
     if (maxSizeBytes <= 0) {
-      cache = Caffeine.newBuilder().maximumSize(0).build();
+      cache = Caffeine.newBuilder().executor(Runnable::run).maximumSize(0).build();
       return;
     }
 
-    cache = Caffeine.newBuilder().maximumWeight(maxSizeBytes)
+    cache = Caffeine.newBuilder().executor(Runnable::run).maximumWeight(maxSizeBytes)
       .weigher((RowCacheKey key,
         RowCells value) -> (int) Math.min(entryHeapSize(key, value), Integer.MAX_VALUE))
       .recordStats().build();

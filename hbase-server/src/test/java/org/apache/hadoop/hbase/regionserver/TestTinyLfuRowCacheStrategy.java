@@ -26,7 +26,6 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.KeyValue;
-import org.apache.hadoop.hbase.Waiter;
 import org.apache.hadoop.hbase.client.RegionInfo;
 import org.apache.hadoop.hbase.testclassification.RegionServerTests;
 import org.apache.hadoop.hbase.testclassification.SmallTests;
@@ -57,13 +56,14 @@ public class TestTinyLfuRowCacheStrategy {
     strategy.evictRow(key);
     assertEquals(1, strategy.getInvalidatedRowCount());
 
-    // Rows that do not fit in the cache evict others because the cache is full
+    // Rows that do not fit in the cache evict others because the cache is full. The cache evicts on
+    // the calling thread, so it holds no more rows than fit as soon as cacheRow returns.
     int rowSize = (int) (strategy.getMaxSize() / 10);
     for (int i = 0; i < 30; i++) {
       strategy.cacheRow(new RowCacheKey(region, Bytes.toBytes("row" + i)), row("row" + i, rowSize));
+      assertTrue(strategy.getCount() < 10, "rows cached after row" + i);
     }
-    Waiter.waitFor(conf, 10_000, () -> strategy.getEvictedRowCount() > 0);
-    assertTrue(strategy.getCount() < 30);
+    assertTrue(strategy.getEvictedRowCount() > 0);
     assertEquals(1, strategy.getInvalidatedRowCount());
   }
 
