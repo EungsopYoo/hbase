@@ -82,7 +82,10 @@ public class RowCells implements HeapSize {
 
   @Override
   public long heapSize() {
-    long cellsSize = cells.stream().mapToLong(Cell::heapSize).sum();
+    long cellsSize = 0;
+    for (Cell cell : cells) {
+      cellsSize += cell.heapSize();
+    }
     // The list is created with the exact capacity, so its array holds one reference per cell
     return FIXED_OVERHEAD + ClassSize.ARRAYLIST
       + ClassSize.align(ClassSize.ARRAY + (long) cells.size() * ClassSize.REFERENCE) + cellsSize;
