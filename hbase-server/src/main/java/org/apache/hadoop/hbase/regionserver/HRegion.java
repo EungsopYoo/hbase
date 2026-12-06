@@ -468,6 +468,12 @@ public class HRegion implements HeapSize, PropagatingConfigurationObserver, Regi
   private final boolean isRowCacheEnabled;
 
   /**
+   * Whether no column family of this region sets a TTL, which the row cache requires. Decided once,
+   * as {@link #isRowCacheEnabled}, so that a Get does not check every column family.
+   */
+  private final boolean isRowCacheDefaultTtl;
+
+  /**
    * The default setting for whether to enable on-demand CF loading for scan requests to this
    * region. Requests can override it.
    */
@@ -1020,6 +1026,7 @@ public class HRegion implements HeapSize, PropagatingConfigurationObserver, Regi
       .mapToInt(ColumnFamilyDescriptor::getBlocksize).min().orElse(HConstants.DEFAULT_BLOCKSIZE);
 
     this.isRowCacheEnabled = checkRowCacheConfig();
+    this.isRowCacheDefaultTtl = RowCache.isDefaultTtl(htableDescriptor);
   }
 
   boolean checkRowCacheConfig() {
@@ -3369,7 +3376,11 @@ public class HRegion implements HeapSize, PropagatingConfigurationObserver, Regi
   RegionScannerImpl getScannerWithResults(Get get, Scan scan, List<Cell> results,
     RpcCallContext context) throws IOException {
     // Cells that a coprocessor added before the read are not part of the row, so do not cache them
-    if (rowCache == null || !results.isEmpty() || !rowCache.canCacheRow(get, this)) {
+    if (rowCache == null || !results.isEmpty() || !rowCache.isEnabledFor(this)) {
+      return getScannerWithResults(scan, results);
+    }
+    if (!rowCache.canCacheRow(get, this)) {
+      rowCache.countUncacheableGet();
       return getScannerWithResults(scan, results);
     }
 
@@ -3396,7 +3407,7 @@ public class HRegion implements HeapSize, PropagatingConfigurationObserver, Regi
       closeRegionOperation(Operation.GET);
     }
 
-    Object loadToken = rowCache.startLoad(key);
+    RowCache.LoadToken loadToken = rowCache.startLoad(key);
     try {
       // The context may be shared by the actions of a multi request, so take the difference
       long blockBytesScannedBefore = context.getBlockBytesScanned();
@@ -3410,7 +3421,7 @@ public class HRegion implements HeapSize, PropagatingConfigurationObserver, Regi
 
       return scanner;
     } finally {
-      rowCache.endLoad(key, loadToken);
+      rowCache.endLoad(loadToken);
     }
   }
 
@@ -9037,6 +9048,13 @@ public class HRegion implements HeapSize, PropagatingConfigurationObserver, Regi
   @Override
   public boolean isRowCacheEnabled() {
     return isRowCacheEnabled;
+  }
+
+  /**
+   * Returns whether no column family of this region sets a TTL, which the row cache requires.
+   */
+  boolean isRowCacheDefaultTtl() {
+    return isRowCacheDefaultTtl;
   }
 
   /**

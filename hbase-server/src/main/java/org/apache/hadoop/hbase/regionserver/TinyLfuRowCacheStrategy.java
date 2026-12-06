@@ -20,8 +20,6 @@ package org.apache.hadoop.hbase.regionserver;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Policy;
-import com.github.benmanes.caffeine.cache.RemovalCause;
-import com.github.benmanes.caffeine.cache.RemovalListener;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.LongAdder;
@@ -32,34 +30,30 @@ import org.checkerframework.checker.nullness.qual.NonNull;
 
 @org.apache.yetus.audience.InterfaceAudience.Private
 public class TinyLfuRowCacheStrategy implements RowCacheStrategy {
-  private final class EvictionListener
-    implements RemovalListener<@NonNull RowCacheKey, @NonNull RowCells> {
-    @Override
-    public void onRemoval(RowCacheKey key, RowCells value, @NonNull RemovalCause cause) {
-      evictedRowCount.increment();
-    }
-  }
-
   private final Cache<@NonNull RowCacheKey, RowCells> cache;
 
-  // Cache.stats().evictionCount() does not count explicit removals, so we maintain our own counter
-  // that also counts rows invalidated by mutations.
-  private final LongAdder evictedRowCount = new LongAdder();
+  // Cache.stats().evictionCount() does not count explicit removals, so count them separately. They
+  // are counted where the rows are removed rather than by a removal listener, so the count is up to
+  // date when evictRow returns.
+  private final LongAdder invalidatedRowCount = new LongAdder();
 
   public TinyLfuRowCacheStrategy(Configuration conf) {
     this(MemorySizeUtil.getRowCacheSize(conf));
   }
 
   private TinyLfuRowCacheStrategy(long maxSizeBytes) {
+    // Run Caffeine's maintenance (draining its buffers and evicting) on the calling thread. The
+    // default executor, ForkJoinPool.commonPool(), costs a task submission after most writes and
+    // removals, which takes longer than the maintenance itself. HBASE-29670
     if (maxSizeBytes <= 0) {
-      cache = Caffeine.newBuilder().maximumSize(0).build();
+      cache = Caffeine.newBuilder().executor(Runnable::run).maximumSize(0).build();
       return;
     }
 
-    cache = Caffeine.newBuilder().maximumWeight(maxSizeBytes)
-      .removalListener(new EvictionListener()).weigher((RowCacheKey key,
+    cache = Caffeine.newBuilder().executor(Runnable::run).maximumWeight(maxSizeBytes)
+      .weigher((RowCacheKey key,
         RowCells value) -> (int) Math.min(entryHeapSize(key, value), Integer.MAX_VALUE))
-      .build();
+      .recordStats().build();
   }
 
   /**
@@ -77,12 +71,18 @@ public class TinyLfuRowCacheStrategy implements RowCacheStrategy {
 
   @Override
   public void evictRow(RowCacheKey key) {
-    cache.asMap().remove(key);
+    if (cache.asMap().remove(key) != null) {
+      invalidatedRowCount.increment();
+    }
   }
 
   @Override
   public void evictRowsByRegion(String encodedRegionName) {
-    cache.asMap().keySet().removeIf(key -> key.isSameRegion(encodedRegionName));
+    for (RowCacheKey key : cache.asMap().keySet()) {
+      if (key.isSameRegion(encodedRegionName)) {
+        evictRow(key);
+      }
+    }
   }
 
   @Override
@@ -92,7 +92,12 @@ public class TinyLfuRowCacheStrategy implements RowCacheStrategy {
 
   @Override
   public long getEvictedRowCount() {
-    return evictedRowCount.sum();
+    return cache.stats().evictionCount();
+  }
+
+  @Override
+  public long getInvalidatedRowCount() {
+    return invalidatedRowCount.sum();
   }
 
   @Override

@@ -22,7 +22,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
+import java.util.NavigableSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -31,10 +31,12 @@ import java.util.concurrent.atomic.LongAdder;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.client.ColumnFamilyDescriptor;
 import org.apache.hadoop.hbase.client.ColumnFamilyDescriptorBuilder;
 import org.apache.hadoop.hbase.client.Consistency;
 import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Mutation;
+import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.util.EnvironmentEdgeManager;
 import org.apache.hadoop.hbase.util.ReflectionUtils;
 import org.slf4j.Logger;
@@ -77,7 +79,7 @@ public class RowCache {
    * Registering a token, removing it for a mutation and consuming it for caching run inside
    * {@code compute} of {@link #rowLevelBarrierMap} for the same key, so they do not interleave.
    */
-  private final Map<RowKey, Object> loadTokenMap = new ConcurrentHashMap<>();
+  private final Map<RowKey, LoadToken> loadTokenMap = new ConcurrentHashMap<>();
   /**
    * Source of the row cache sequence numbers of the regions on this region server. A region takes a
    * new number whenever it opens, and whenever a bulk load or a refresh changes the store files it
@@ -91,7 +93,7 @@ public class RowCache {
    * cached, so a row larger than the cache would be cloned on every miss and evicted right away.
    * The eviction policy also ignores sizes, so a large row could evict many small rows at once.
    */
-  static final int MAX_ROW_SIZE_DIVISOR = 100;
+  public static final int MAX_ROW_SIZE_DIVISOR = 100;
   /**
    * The minimum interval between the logs about rows too large for the row cache. A row that is too
    * large is never cached, so every Get of the row would log if the logs were not limited.
@@ -103,6 +105,7 @@ public class RowCache {
   // A Get that finds a row whose cell has expired reads the region, so it is counted as a miss
   private final LongAdder hitCount = new LongAdder();
   private final LongAdder missCount = new LongAdder();
+  private final LongAdder uncacheableGetCount = new LongAdder();
   private final long maxRowSize;
   private final LongAdder tooLargeRowCount = new LongAdder();
   private final AtomicLong nextTooLargeRowLogTime = new AtomicLong();
@@ -133,6 +136,18 @@ public class RowCache {
     @Override
     public int hashCode() {
       return hash;
+    }
+  }
+
+  /**
+   * A Get that is reading a row to populate the row cache. Tokens are compared by identity, so that
+   * a Get removes only its own token. It carries the key of the row for the later steps of the Get.
+   */
+  static final class LoadToken {
+    private final RowKey rowKey;
+
+    private LoadToken(RowKey rowKey) {
+      this.rowKey = rowKey;
     }
   }
 
@@ -239,6 +254,18 @@ public class RowCache {
     rowCacheStrategy.evictRowsByRegion(encodedRegionName);
   }
 
+  /**
+   * Returns whether the row cache applies to the region, that is, whether both the region server
+   * and the table enable it.
+   */
+  boolean isEnabledFor(Region region) {
+    return enabledByConf && region.isRowCacheEnabled();
+  }
+
+  void countUncacheableGet() {
+    uncacheableGetCount.increment();
+  }
+
   // @formatter:off
   /**
    * Row cache is only enabled when the following conditions are met:
@@ -263,9 +290,9 @@ public class RowCache {
    * @return true if the row can be cached, false otherwise
    */
   // @formatter:on
-  boolean canCacheRow(Get get, Region region) {
-    return enabledByConf && region.isRowCacheEnabled() && get.getCacheBlocks()
-      && get.getFilter() == null && isRetrieveAllCells(get, region) && isDefaultTtl(region)
+  boolean canCacheRow(Get get, HRegion region) {
+    return isEnabledFor(region) && get.getCacheBlocks() && get.getFilter() == null
+      && isRetrieveAllCells(get, region) && region.isRowCacheDefaultTtl()
       && get.getAttributesMap().isEmpty() && !get.isCheckExistenceOnly()
       && get.getColumnFamilyTimeRange().isEmpty() && get.getConsistency() == Consistency.STRONG
       && get.getMaxResultsPerColumnFamily() == -1 && get.getMaxVersions() == 1
@@ -278,13 +305,25 @@ public class RowCache {
       return false;
     }
 
-    boolean hasQualifier = get.getFamilyMap().values().stream().anyMatch(Objects::nonNull);
-    return !hasQualifier;
+    for (NavigableSet<byte[]> qualifiers : get.getFamilyMap().values()) {
+      if (qualifiers != null) {
+        return false;
+      }
+    }
+    return true;
   }
 
-  private static boolean isDefaultTtl(Region region) {
-    return Arrays.stream(region.getTableDescriptor().getColumnFamilies())
-      .allMatch(cfd -> cfd.getTimeToLive() == ColumnFamilyDescriptorBuilder.DEFAULT_TTL);
+  /**
+   * Returns whether no column family of the table sets a TTL. The row cache does not cache rows of
+   * such a table, since it does not expire the cached cells by the TTL of their column families.
+   */
+  static boolean isDefaultTtl(TableDescriptor tableDescriptor) {
+    for (ColumnFamilyDescriptor cfd : tableDescriptor.getColumnFamilies()) {
+      if (cfd.getTimeToLive() != ColumnFamilyDescriptorBuilder.DEFAULT_TTL) {
+        return false;
+      }
+    }
+    return true;
   }
 
   // For testing only
@@ -320,16 +359,15 @@ public class RowCache {
 
   /**
    * Registers a Get that is about to read a row to populate the row cache. Call it before reading
-   * the row, and call {@link #endLoad(RowCacheKey, Object)} after the read regardless of its
-   * result.
+   * the row, and call {@link #endLoad(LoadToken)} after the read regardless of its result.
    * @param key the cache key of the row
-   * @return the token to pass to {@link #cache(List, RowCacheKey, Object)}, or null if a mutation
-   *         of the row is in progress or another Get is already loading the row
+   * @return the token to pass to {@link #cache(List, RowCacheKey, LoadToken)}, or null if a
+   *         mutation of the row is in progress or another Get is already loading the row
    */
-  Object startLoad(RowCacheKey key) {
-    Object token = new Object();
+  LoadToken startLoad(RowCacheKey key) {
+    LoadToken token = new LoadToken(new RowKey(key));
     boolean[] registered = new boolean[1];
-    rowLevelBarrierMap.compute(new RowKey(key), (k, counter) -> {
+    rowLevelBarrierMap.compute(token.rowKey, (k, counter) -> {
       if (counter == null) {
         registered[0] = loadTokenMap.putIfAbsent(k, token) == null;
       }
@@ -340,12 +378,11 @@ public class RowCache {
 
   /**
    * Unregisters the Get registered by {@link #startLoad(RowCacheKey)}.
-   * @param key   the cache key of the row
    * @param token the token returned by {@link #startLoad(RowCacheKey)}
    */
-  void endLoad(RowCacheKey key, Object token) {
+  void endLoad(LoadToken token) {
     if (token != null) {
-      loadTokenMap.remove(new RowKey(key), token);
+      loadTokenMap.remove(token.rowKey, token);
     }
   }
 
@@ -356,7 +393,7 @@ public class RowCache {
    * @param key     the cache key of the row
    * @param token   the token returned by {@link #startLoad(RowCacheKey)}
    */
-  void cache(List<Cell> results, RowCacheKey key, Object token) {
+  void cache(List<Cell> results, RowCacheKey key, LoadToken token) {
     if (token == null) {
       // A mutation of the row was in progress, or another Get is loading the row
       return;
@@ -380,7 +417,7 @@ public class RowCache {
       return;
     }
     // The row cache is populated only when no row level barriers remain
-    rowLevelBarrierMap.computeIfAbsent(new RowKey(key), k -> {
+    rowLevelBarrierMap.computeIfAbsent(token.rowKey, k -> {
       if (loadTokenMap.remove(k, token)) {
         rowCacheStrategy.cacheRow(key, rowCells);
       }
@@ -431,12 +468,14 @@ public class RowCache {
   /**
    * Returns the number of rows that were not cached because they were too large for the row cache.
    */
-  long getTooLargeRowCount() {
+  public long getTooLargeRowCount() {
     return tooLargeRowCount.sum();
   }
 
-  // For testing only
-  long getMaxRowSize() {
+  /**
+   * Returns the largest serialized size of a row that the row cache caches.
+   */
+  public long getMaxRowSize() {
     return maxRowSize;
   }
 
@@ -476,24 +515,48 @@ public class RowCache {
     }
   }
 
-  long getHitCount() {
+  /**
+   * Returns whether the row cache is enabled on this region server, that is, whether row.cache.size
+   * is greater than zero. A table must also enable the row cache for its rows to be cached.
+   */
+  public boolean isEnabled() {
+    return enabledByConf;
+  }
+
+  public long getHitCount() {
     return hitCount.sum();
   }
 
-  long getMissCount() {
+  public long getMissCount() {
     return missCount.sum();
   }
 
-  long getSize() {
+  public long getSize() {
     return rowCacheStrategy.getSize();
   }
 
-  long getCount() {
+  public long getMaxSize() {
+    return rowCacheStrategy.getMaxSize();
+  }
+
+  public long getCount() {
     return rowCacheStrategy.getCount();
   }
 
-  long getEvictedRowCount() {
+  public long getEvictedRowCount() {
     return rowCacheStrategy.getEvictedRowCount();
+  }
+
+  public long getInvalidatedRowCount() {
+    return rowCacheStrategy.getInvalidatedRowCount();
+  }
+
+  /**
+   * Returns the number of Gets that the row cache did not serve because of their conditions, such
+   * as a filter or a subset of the columns, although their tables enable the row cache.
+   */
+  public long getUncacheableGetCount() {
+    return uncacheableGetCount.sum();
   }
 
   // For testing only

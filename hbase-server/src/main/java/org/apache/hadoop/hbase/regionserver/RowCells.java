@@ -48,7 +48,10 @@ public class RowCells implements HeapSize {
         throw new CloneNotSupportedException("Cell is not an ExtendedCell");
       }
       try {
-        // To garbage collect the objects referenced by the cells
+        // The cells read from a region refer to the buffers they were read from, such as a whole
+        // HFile block or a MemStoreLAB chunk. Without a copy, a cached row would keep those buffers
+        // in the heap although its heap size counts only the cells. It would also read other data
+        // once an off-heap BucketCache block or a pooled MemStoreLAB chunk is released and reused.
         ExtendedCell cloned = extCell.deepClone();
         this.cells.add(cloned);
         long exp = expirationTimeOf(cloned);
@@ -79,7 +82,10 @@ public class RowCells implements HeapSize {
 
   @Override
   public long heapSize() {
-    long cellsSize = cells.stream().mapToLong(Cell::heapSize).sum();
+    long cellsSize = 0;
+    for (Cell cell : cells) {
+      cellsSize += cell.heapSize();
+    }
     // The list is created with the exact capacity, so its array holds one reference per cell
     return FIXED_OVERHEAD + ClassSize.ARRAYLIST
       + ClassSize.align(ClassSize.ARRAY + (long) cells.size() * ClassSize.REFERENCE) + cellsSize;

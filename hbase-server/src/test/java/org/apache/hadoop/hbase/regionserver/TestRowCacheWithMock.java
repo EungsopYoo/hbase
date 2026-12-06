@@ -112,6 +112,7 @@ public class TestRowCacheWithMock {
     Mockito.when(region.getScanner(scan)).thenReturn(regionScanner);
     Mockito.when(region.getReadOnlyConfiguration()).thenReturn(conf);
     Mockito.when(region.isRowCacheEnabled()).thenReturn(true);
+    Mockito.when(region.isRowCacheDefaultTtl()).thenReturn(true);
     Mockito.when(region.getScannerWithResults(Mockito.any(Get.class), Mockito.any(Scan.class),
       Mockito.anyList(), Mockito.any())).thenCallRealMethod();
 
@@ -166,6 +167,7 @@ public class TestRowCacheWithMock {
     Mockito.when(region.getRegionInfo()).thenReturn(regionInfo);
     Mockito.when(region.getBlockCache()).thenReturn(Mockito.mock(BlockCache.class));
     Mockito.when(region.isRowCacheEnabled()).thenReturn(true);
+    Mockito.when(region.isRowCacheDefaultTtl()).thenReturn(true);
     Mockito.when(region.getRegionServerServices()).thenReturn(rss);
 
     CheckAndMutate checkAndMutate = CheckAndMutate.newBuilder("row".getBytes())
@@ -346,6 +348,7 @@ public class TestRowCacheWithMock {
     Mockito.when(region.getScanner(scan)).thenReturn(regionScanner);
     Mockito.when(region.getReadOnlyConfiguration()).thenReturn(conf);
     Mockito.when(region.isRowCacheEnabled()).thenReturn(true);
+    Mockito.when(region.isRowCacheDefaultTtl()).thenReturn(true);
     Mockito.when(region.getScannerWithResults(Mockito.any(Get.class), Mockito.any(Scan.class),
       Mockito.anyList(), Mockito.any())).thenCallRealMethod();
 
@@ -375,6 +378,7 @@ public class TestRowCacheWithMock {
     HRegion region = Mockito.mock(HRegion.class);
     Mockito.when(region.getRegionInfo()).thenReturn(regionInfo);
     Mockito.when(region.isRowCacheEnabled()).thenReturn(true);
+    Mockito.when(region.isRowCacheDefaultTtl()).thenReturn(true);
 
     // The table enables the row cache, but the row cache has no space, so mutations skip barriers
     assertEquals("batch", rowCache.mutateWithRowCacheBarrier(region,
@@ -404,12 +408,34 @@ public class TestRowCacheWithMock {
     rowCache.removeRowLevelBarrier(keyBefore);
 
     // A mutation that starts before the Get caches the row removes the token of the Get
-    Object token = rowCache.startLoad(keyAfter);
+    RowCache.LoadToken token = rowCache.startLoad(keyAfter);
     assertNotNull(token);
     rowCache.createRowLevelBarrier(keyBefore);
     rowCache.removeRowLevelBarrier(keyBefore);
     rowCache.cache(List.of(KeyValueTestUtil.create("row", "CF", "q1", 1, "v1")), keyAfter, token);
     assertNull(rowCache.getRow(keyAfter));
+  }
+
+  @Test
+  public void testEndLoadLetsTheNextGetLoadTheRow() {
+    Configuration conf = HBaseConfiguration.create();
+    conf.setFloat(HConstants.ROW_CACHE_SIZE_KEY, 0.01f);
+    RowCache rowCache = new RowCache(conf);
+    RegionInfo regionInfo = Mockito.mock(RegionInfo.class);
+    Mockito.when(regionInfo.getEncodedName()).thenReturn("region1");
+    HRegion region = Mockito.mock(HRegion.class);
+    Mockito.when(region.getRegionInfo()).thenReturn(regionInfo);
+    RowCacheKey key = new RowCacheKey(region, "row".getBytes());
+
+    // While a Get is loading the row, another Get of the row does not load it
+    RowCache.LoadToken token = rowCache.startLoad(key);
+    assertNotNull(token);
+    assertNull(rowCache.startLoad(key));
+
+    // A Get that ends without caching the row, such as one that read only the memstore, lets the
+    // next Get load the row
+    rowCache.endLoad(token);
+    assertNotNull(rowCache.startLoad(key));
   }
 
   @Test
@@ -509,12 +535,12 @@ public class TestRowCacheWithMock {
     assertEquals(size, cells.stream().mapToLong(Cell::getSerializedSize).sum());
 
     RowCacheKey key = new RowCacheKey(region, rowKey);
-    Object token = rowCache.startLoad(key);
+    RowCache.LoadToken token = rowCache.startLoad(key);
     assertNotNull(token);
     try {
       rowCache.cache(cells, key, token);
     } finally {
-      rowCache.endLoad(key, token);
+      rowCache.endLoad(token);
     }
     return rowCache.getRow(key) != null;
   }
