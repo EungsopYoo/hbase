@@ -21,8 +21,10 @@ import static org.apache.hadoop.hbase.HConstants.HFILE_BLOCK_CACHE_SIZE_KEY;
 import static org.apache.hadoop.hbase.HConstants.ROW_CACHE_SIZE_KEY;
 import static org.apache.hadoop.hbase.regionserver.MetricsRegionServerSource.ROW_CACHE_EVICTED_ROW_COUNT;
 import static org.apache.hadoop.hbase.regionserver.MetricsRegionServerSource.ROW_CACHE_HIT_COUNT;
+import static org.apache.hadoop.hbase.regionserver.MetricsRegionServerSource.ROW_CACHE_INVALIDATED_ROW_COUNT;
 import static org.apache.hadoop.hbase.regionserver.MetricsRegionServerSource.ROW_CACHE_MISS_COUNT;
 import static org.apache.hadoop.hbase.regionserver.MetricsRegionServerSource.ROW_CACHE_TOO_LARGE_ROW_COUNT;
+import static org.apache.hadoop.hbase.regionserver.MetricsRegionServerSource.ROW_CACHE_UNCACHEABLE_GET_COUNT;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -70,6 +72,7 @@ import org.apache.hadoop.hbase.coprocessor.ObserverContext;
 import org.apache.hadoop.hbase.coprocessor.RegionCoprocessor;
 import org.apache.hadoop.hbase.coprocessor.RegionCoprocessorEnvironment;
 import org.apache.hadoop.hbase.coprocessor.RegionObserver;
+import org.apache.hadoop.hbase.filter.KeyOnlyFilter;
 import org.apache.hadoop.hbase.io.encoding.DataBlockEncoding;
 import org.apache.hadoop.hbase.ipc.RpcCallContext;
 import org.apache.hadoop.hbase.test.MetricsAssertHelper;
@@ -199,6 +202,42 @@ public class TestRowCache {
   }
 
   @Test
+  public void testUncacheableGetsAreCounted() throws Exception {
+    byte[] rowKey = "row".getBytes();
+    table.put(new Put(rowKey).addColumn(CF1, Q1, "v".getBytes()));
+    admin.flush(tableName);
+    recomputeMetrics();
+    setCounterBase(ROW_CACHE_UNCACHEABLE_GET_COUNT,
+      metricsHelper.getCounter(ROW_CACHE_UNCACHEABLE_GET_COUNT, serverSource));
+    setCounterBase(ROW_CACHE_HIT_COUNT,
+      metricsHelper.getCounter(ROW_CACHE_HIT_COUNT, serverSource));
+    setCounterBase(ROW_CACHE_MISS_COUNT,
+      metricsHelper.getCounter(ROW_CACHE_MISS_COUNT, serverSource));
+
+    // Gets that read a subset of the columns or use a filter are neither hits nor misses
+    table.get(new Get(rowKey).addColumn(CF1, Q1));
+    table.get(new Get(rowKey).setFilter(new KeyOnlyFilter()));
+    recomputeMetrics();
+    assertCounterDiff(ROW_CACHE_UNCACHEABLE_GET_COUNT, 2);
+    assertCounterDiff(ROW_CACHE_HIT_COUNT, 0);
+    assertCounterDiff(ROW_CACHE_MISS_COUNT, 0);
+
+    // Gets on a table that does not enable the row cache are not counted
+    TableName otherTableName = TableName.valueOf(tableName.getNameAsString() + "_other");
+    admin.createTable(TableDescriptorBuilder.newBuilder(otherTableName)
+      .setColumnFamily(ColumnFamilyDescriptorBuilder.of(CF1)).build());
+    try (Table otherTable = admin.getConnection().getTable(otherTableName)) {
+      otherTable.put(new Put(rowKey).addColumn(CF1, Q1, "v".getBytes()));
+      otherTable.get(new Get(rowKey).addColumn(CF1, Q1));
+    } finally {
+      admin.disableTable(otherTableName);
+      admin.deleteTable(otherTableName);
+    }
+    recomputeMetrics();
+    assertCounterDiff(ROW_CACHE_UNCACHEABLE_GET_COUNT, 0);
+  }
+
+  @Test
   public void testGetWithRowCache() throws IOException {
     byte[] rowKey = "row".getBytes();
     Get get = new Get(rowKey);
@@ -213,6 +252,8 @@ public class TestRowCache {
       metricsHelper.getCounter(ROW_CACHE_HIT_COUNT, serverSource));
     setCounterBase(ROW_CACHE_MISS_COUNT,
       metricsHelper.getCounter(ROW_CACHE_MISS_COUNT, serverSource));
+    setCounterBase(ROW_CACHE_INVALIDATED_ROW_COUNT,
+      metricsHelper.getCounter(ROW_CACHE_INVALIDATED_ROW_COUNT, serverSource));
     setCounterBase(ROW_CACHE_EVICTED_ROW_COUNT,
       metricsHelper.getCounter(ROW_CACHE_EVICTED_ROW_COUNT, serverSource));
 
@@ -227,7 +268,7 @@ public class TestRowCache {
     recomputeMetrics();
     assertCounterDiff(ROW_CACHE_HIT_COUNT, 0);
     assertCounterDiff(ROW_CACHE_MISS_COUNT, 0);
-    assertCounterDiff(ROW_CACHE_EVICTED_ROW_COUNT, 0);
+    assertCounterDiff(ROW_CACHE_INVALIDATED_ROW_COUNT, 0);
 
     // First get to populate the row cache
     result = table.get(get);
@@ -241,7 +282,7 @@ public class TestRowCache {
     // Ensure the get operation from HFile without row cache
     assertCounterDiff(ROW_CACHE_HIT_COUNT, 0);
     assertCounterDiff(ROW_CACHE_MISS_COUNT, 1);
-    assertCounterDiff(ROW_CACHE_EVICTED_ROW_COUNT, 0);
+    assertCounterDiff(ROW_CACHE_INVALIDATED_ROW_COUNT, 0);
 
     // Get from the row cache
     result = table.get(get);
@@ -255,7 +296,7 @@ public class TestRowCache {
     // Ensure the get operation from the row cache
     assertCounterDiff(ROW_CACHE_HIT_COUNT, 1);
     assertCounterDiff(ROW_CACHE_MISS_COUNT, 0);
-    assertCounterDiff(ROW_CACHE_EVICTED_ROW_COUNT, 0);
+    assertCounterDiff(ROW_CACHE_INVALIDATED_ROW_COUNT, 0);
 
     // Row cache is invalidated by the put operation
     assertNotNull(rowCache.getRow(rowCacheKey));
@@ -263,7 +304,9 @@ public class TestRowCache {
     recomputeMetrics();
     assertCounterDiff(ROW_CACHE_HIT_COUNT, 0);
     assertCounterDiff(ROW_CACHE_MISS_COUNT, 0);
-    assertCounterDiff(ROW_CACHE_EVICTED_ROW_COUNT, 1);
+    assertCounterDiff(ROW_CACHE_INVALIDATED_ROW_COUNT, 1);
+    // The row is invalidated, not evicted for the size of the row cache
+    assertCounterDiff(ROW_CACHE_EVICTED_ROW_COUNT, 0);
 
     // Get is executed without the row cache; however, the cache is re-populated as a result
     result = table.get(get);
@@ -273,7 +316,7 @@ public class TestRowCache {
     // Ensure the get operation not from the row cache
     assertCounterDiff(ROW_CACHE_HIT_COUNT, 0);
     assertCounterDiff(ROW_CACHE_MISS_COUNT, 1);
-    assertCounterDiff(ROW_CACHE_EVICTED_ROW_COUNT, 0);
+    assertCounterDiff(ROW_CACHE_INVALIDATED_ROW_COUNT, 0);
 
     // Get again with the row cache
     result = table.get(get);
@@ -283,7 +326,7 @@ public class TestRowCache {
     // Ensure the get operation from the row cache
     assertCounterDiff(ROW_CACHE_HIT_COUNT, 1);
     assertCounterDiff(ROW_CACHE_MISS_COUNT, 0);
-    assertCounterDiff(ROW_CACHE_EVICTED_ROW_COUNT, 0);
+    assertCounterDiff(ROW_CACHE_INVALIDATED_ROW_COUNT, 0);
 
     // Row cache is invalidated by the increment operation
     assertNotNull(rowCache.getRow(rowCacheKey));

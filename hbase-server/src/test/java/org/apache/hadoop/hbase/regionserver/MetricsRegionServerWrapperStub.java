@@ -718,6 +718,16 @@ public class MetricsRegionServerWrapperStub implements MetricsRegionServerWrappe
   }
 
   @Override
+  public long getRowCacheInvalidatedRowCount() {
+    return 4;
+  }
+
+  @Override
+  public long getRowCacheUncacheableGetCount() {
+    return 5;
+  }
+
+  @Override
   public long getRowCacheTooLargeRowCount() {
     return 3;
   }

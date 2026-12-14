@@ -18,7 +18,9 @@
 package org.apache.hadoop.hbase.regionserver;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
@@ -95,5 +97,23 @@ public class TestRowCacheHRegion {
 
     region.close();
     walFactory.close();
+  }
+
+  @Test
+  public void testRowCacheDefaultTtl(TestInfo testInfo) throws Exception {
+    TableName tableName = TableName.valueOf(testInfo.getTestMethod().get().getName());
+    HRegion region = TEST_UTIL.createLocalHRegion(TableDescriptorBuilder.newBuilder(tableName)
+      .setColumnFamily(ColumnFamilyDescriptorBuilder.of(CF)).build(), null, null);
+    assertTrue(region.isRowCacheDefaultTtl());
+    HBaseTestingUtil.closeRegionAndWAL(region);
+
+    // A TTL on one of the column families keeps the rows of the region out of the row cache
+    region = TEST_UTIL.createLocalHRegion(TableDescriptorBuilder.newBuilder(tableName)
+      .setColumnFamily(ColumnFamilyDescriptorBuilder.of(CF))
+      .setColumnFamily(
+        ColumnFamilyDescriptorBuilder.newBuilder(Bytes.toBytes("cf2")).setTimeToLive(60).build())
+      .build(), null, null);
+    assertFalse(region.isRowCacheDefaultTtl());
+    HBaseTestingUtil.closeRegionAndWAL(region);
   }
 }

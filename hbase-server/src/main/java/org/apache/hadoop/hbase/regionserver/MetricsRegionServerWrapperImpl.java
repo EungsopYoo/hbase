@@ -1266,6 +1266,16 @@ class MetricsRegionServerWrapperImpl implements MetricsRegionServerWrapper {
   }
 
   @Override
+  public long getRowCacheInvalidatedRowCount() {
+    return this.rowCache != null ? this.rowCache.getInvalidatedRowCount() : 0L;
+  }
+
+  @Override
+  public long getRowCacheUncacheableGetCount() {
+    return this.rowCache != null ? this.rowCache.getUncacheableGetCount() : 0L;
+  }
+
+  @Override
   public long getRowCacheTooLargeRowCount() {
     return this.rowCache != null ? this.rowCache.getTooLargeRowCount() : 0L;
   }
