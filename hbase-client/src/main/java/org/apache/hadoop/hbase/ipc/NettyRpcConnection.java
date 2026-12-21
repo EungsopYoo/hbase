@@ -299,8 +299,10 @@ class NettyRpcConnection extends RpcConnection {
             IOException ex = toIOE(future.cause());
             LOG.warn(
               "Exception encountered while connecting to the server " + remoteId.getAddress(), ex);
-            failInit(ch, ex);
+            // Register the failed server before failing the pending calls, so that their callbacks
+            // can see it and clear the cached region locations of the whole server.
             rpcClient.failedServers.addToFailedServers(remoteId.getAddress(), future.cause());
+            failInit(ch, ex);
             return;
           }
           NettyFutureUtils.safeWriteAndFlush(ch, connectionHeaderPreamble.retainedDuplicate());
