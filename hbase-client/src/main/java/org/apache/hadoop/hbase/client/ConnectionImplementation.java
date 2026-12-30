@@ -73,6 +73,7 @@ import org.apache.hadoop.hbase.client.trace.TableOperationSpanBuilder;
 import org.apache.hadoop.hbase.exceptions.ClientExceptionsUtil;
 import org.apache.hadoop.hbase.exceptions.ConnectionClosedException;
 import org.apache.hadoop.hbase.exceptions.RegionMovedException;
+import org.apache.hadoop.hbase.ipc.FailedServers;
 import org.apache.hadoop.hbase.ipc.RpcClient;
 import org.apache.hadoop.hbase.ipc.RpcClientFactory;
 import org.apache.hadoop.hbase.ipc.RpcControllerFactory;
@@ -649,6 +650,10 @@ public class ConnectionImplementation implements ClusterConnection, Closeable {
    */
   RpcClient getRpcClient() {
     return rpcClient;
+  }
+
+  FailedServers getFailedServers() {
+    return rpcClient.getFailedServers();
   }
 
   /**
@@ -2065,7 +2070,9 @@ public class ConnectionImplementation implements ClusterConnection, Closeable {
   /**
    * Update the location with the new value (if the exception is a RegionMovedException) or delete
    * it from the cache. Does nothing if we can be sure from the exception that the location is still
-   * accurate, or if the cache has already been updated.
+   * accurate, or if the cache has already been updated. If the source is in {@link FailedServers},
+   * all the cached locations of the source are removed instead, once per failed server window, even
+   * if the location of this region has already been updated.
    * @param exception an object (to simplify user code) on which we will try to find a nested or
    *                  wrapped or both RegionMovedException
    * @param source    server that is the source of the location update.
@@ -2081,6 +2088,35 @@ public class ConnectionImplementation implements ClusterConnection, Closeable {
 
     if (source == null) {
       // This should not happen, but let's secure ourselves.
+      return;
+    }
+
+    Throwable cause = ClientExceptionsUtil.findException(exception);
+    // We may not be able to connect to a failed server for a while. Clear all the cached locations
+    // of the server, otherwise we may get the same exception once per cached region of the server.
+    // This does not depend on whether the location of the triggering region has already been
+    // refreshed, as only the locations which still point at the failed server are removed.
+    if (
+      (cause == null || ClientExceptionsUtil.isMetaClearingException(cause))
+        && !(cause instanceof RegionMovedException)
+        && getFailedServers().isFailedServerAndClaimCacheClear(source.getAddress(), this, source)
+    ) {
+      if (metrics != null) {
+        metrics.incrCacheDroppingExceptions(exception);
+      }
+      if (this.metaReplicaMode == CatalogReplicaMode.LOAD_BALANCE) {
+        RegionLocations locations = getCachedLocation(tableName, rowkey);
+        if (locations != null) {
+          for (HRegionLocation location : locations.getRegionLocations()) {
+            if (location != null && source.equals(location.getServerName())) {
+              metaReplicaSelector.onError(location);
+              break;
+            }
+          }
+        }
+      }
+      LOG.debug("Try clearing all cached region locations of the failed server {}", source);
+      clearCaches(source);
       return;
     }
 
@@ -2106,7 +2142,6 @@ public class ConnectionImplementation implements ClusterConnection, Closeable {
     }
 
     RegionInfo regionInfo = oldLocation.getRegion();
-    Throwable cause = ClientExceptionsUtil.findException(exception);
     if (cause != null) {
       if (!ClientExceptionsUtil.isMetaClearingException(cause)) {
         // We know that the region is still on this region server

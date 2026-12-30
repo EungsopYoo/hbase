@@ -34,8 +34,11 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Modifier;
 import java.net.SocketTimeoutException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadLocalRandom;
@@ -44,12 +47,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntSupplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.CallDroppedException;
 import org.apache.hadoop.hbase.CallQueueTooBigException;
+import org.apache.hadoop.hbase.CatalogReplicaMode;
 import org.apache.hadoop.hbase.Cell;
+import org.apache.hadoop.hbase.ChoreService;
 import org.apache.hadoop.hbase.HBaseServerException;
 import org.apache.hadoop.hbase.HBaseTestingUtility;
 import org.apache.hadoop.hbase.HConstants;
@@ -64,6 +70,7 @@ import org.apache.hadoop.hbase.exceptions.DeserializationException;
 import org.apache.hadoop.hbase.exceptions.RegionMovedException;
 import org.apache.hadoop.hbase.filter.Filter;
 import org.apache.hadoop.hbase.filter.FilterBase;
+import org.apache.hadoop.hbase.ipc.CallTimeoutException;
 import org.apache.hadoop.hbase.ipc.RpcClient;
 import org.apache.hadoop.hbase.master.HMaster;
 import org.apache.hadoop.hbase.regionserver.HRegion;
@@ -1209,5 +1216,279 @@ public class TestConnectionImplementation {
       System.gc();
       Thread.sleep(1000);
     }
+  }
+
+  // A failed server's locations are dropped across all the tables, while the ones on other servers
+  // remain.
+  @Test
+  public void testClearAllCachedLocationsForFailedServer() throws Exception {
+    TableName table1 = tableNameWithSuffix("-failed-one");
+    TableName table2 = tableNameWithSuffix("-failed-two");
+    createSplitTable(table1);
+    createSplitTable(table2);
+    Configuration conf = new Configuration(TEST_UTIL.getConfiguration());
+    try (Connection connection = ConnectionFactory.createConnection(conf)) {
+      ConnectionImplementation conn = (ConnectionImplementation) connection;
+      Map<TableName, List<HRegionLocation>> cached = cacheAllLocations(conn, table1, table2);
+      HRegionLocation trigger = cached.get(table1).get(0);
+      Throwable error = new CallTimeoutException("test failed server");
+      conn.getFailedServers().addToFailedServers(trigger.getServerName().getAddress(), error);
+
+      conn.updateCachedLocations(table1, trigger.getRegion().getRegionName(),
+        trigger.getRegion().getStartKey(), error, trigger.getServerName());
+
+      int removed = 0;
+      int preserved = 0;
+      for (Map.Entry<TableName, List<HRegionLocation>> entry : cached.entrySet()) {
+        for (HRegionLocation location : entry.getValue()) {
+          RegionLocations current =
+            conn.getCachedLocation(entry.getKey(), location.getRegion().getStartKey());
+          if (trigger.getServerName().equals(location.getServerName())) {
+            assertNull(current);
+            removed++;
+          } else {
+            assertNotNull(current);
+            preserved++;
+          }
+        }
+      }
+      assertTrue(removed > 1);
+      assertTrue(preserved > 0);
+    } finally {
+      TEST_UTIL.deleteTableIfAny(table1);
+      TEST_UTIL.deleteTableIfAny(table2);
+    }
+  }
+
+  @Test
+  public void testFailedServerClearDoesNotDependOnTriggerLocationStillBeingCached()
+    throws Exception {
+    TableName table = tableNameWithSuffix("-failed-race");
+    createSplitTable(table);
+    try (Connection connection = ConnectionFactory.createConnection(TEST_UTIL.getConfiguration())) {
+      ConnectionImplementation conn = (ConnectionImplementation) connection;
+      List<HRegionLocation> cached = cacheAllLocations(conn, table).get(table);
+      HRegionLocation trigger = cached.get(0);
+      HRegionLocation sibling = findSibling(cached, trigger);
+      ServerName replacementServer = ServerName.valueOf("replacement", 1234, 1L);
+      conn.updateCachedLocation(trigger.getRegion(), trigger.getServerName(), replacementServer,
+        trigger.getSeqNum() + 1);
+      Throwable error = new CallTimeoutException("test failed server");
+      conn.getFailedServers().addToFailedServers(trigger.getServerName().getAddress(), error);
+
+      conn.updateCachedLocations(table, trigger.getRegion().getRegionName(),
+        trigger.getRegion().getStartKey(), error, trigger.getServerName());
+
+      assertEquals(replacementServer,
+        conn.getCachedLocation(table, trigger.getRegion().getStartKey()).getDefaultRegionLocation()
+          .getServerName());
+      assertNull(conn.getCachedLocation(table, sibling.getRegion().getStartKey()));
+    } finally {
+      TEST_UTIL.deleteTableIfAny(table);
+    }
+  }
+
+  // The new location in a RegionMovedException is still used even if the source is a failed server.
+  @Test
+  public void testRegionMovedFromFailedServerUpdatesTriggeringRegionOnly() throws Exception {
+    TableName table = tableNameWithSuffix("-moved");
+    createSplitTable(table);
+    try (Connection connection = ConnectionFactory.createConnection(TEST_UTIL.getConfiguration())) {
+      ConnectionImplementation conn = (ConnectionImplementation) connection;
+      List<HRegionLocation> cached = cacheAllLocations(conn, table).get(table);
+      HRegionLocation trigger = cached.get(0);
+      HRegionLocation sibling = findSibling(cached, trigger);
+      ServerName newServer = ServerName.valueOf("moved", 1234, 1L);
+      conn.getFailedServers().addToFailedServers(trigger.getServerName().getAddress(),
+        new CallTimeoutException("test failed server"));
+
+      conn.updateCachedLocations(table, trigger.getRegion().getRegionName(),
+        trigger.getRegion().getStartKey(),
+        new RegionMovedException(newServer, trigger.getSeqNum() + 1), trigger.getServerName());
+
+      assertEquals(newServer, conn.getCachedLocation(table, trigger.getRegion().getStartKey())
+        .getDefaultRegionLocation().getServerName());
+      assertNotNull(conn.getCachedLocation(table, sibling.getRegion().getStartKey()));
+    } finally {
+      TEST_UTIL.deleteTableIfAny(table);
+    }
+  }
+
+  // The meta replica selector must learn about the stale location in a server-wide clear too.
+  @Test
+  public void testFailedServerClearTellsMetaReplicaSelector() throws Exception {
+    TableName table = tableNameWithSuffix("-selector");
+    createSplitTable(table);
+    Configuration conf = new Configuration(TEST_UTIL.getConfiguration());
+    conf.set(RegionLocator.LOCATOR_META_REPLICAS_MODE, CatalogReplicaMode.LOAD_BALANCE.toString());
+    conf.set(RegionLocator.LOCATOR_META_REPLICAS_MODE_LOADBALANCE_SELECTOR,
+      RecordingSelector.class.getName());
+    RecordingSelector.STALE_LOCATIONS.clear();
+    try (Connection connection = ConnectionFactory.createConnection(conf)) {
+      ConnectionImplementation conn = (ConnectionImplementation) connection;
+      HRegionLocation trigger = cacheAllLocations(conn, table).get(table).get(0);
+      Throwable error = new CallTimeoutException("test failed server");
+      conn.getFailedServers().addToFailedServers(trigger.getServerName().getAddress(), error);
+
+      conn.updateCachedLocations(table, trigger.getRegion().getRegionName(),
+        trigger.getRegion().getStartKey(), error, trigger.getServerName());
+
+      assertEquals(1, RecordingSelector.STALE_LOCATIONS.size());
+      assertEquals(trigger.getRegion(), RecordingSelector.STALE_LOCATIONS.get(0).getRegion());
+    } finally {
+      TEST_UTIL.deleteTableIfAny(table);
+    }
+  }
+
+  static class RecordingSelector implements CatalogReplicaLoadBalanceSelector {
+    static final List<HRegionLocation> STALE_LOCATIONS = new CopyOnWriteArrayList<>();
+
+    RecordingSelector(TableName tableName, ChoreService choreService, IntSupplier replicaCount) {
+    }
+
+    @Override
+    public void onError(HRegionLocation loc) {
+      STALE_LOCATIONS.add(loc);
+    }
+
+    @Override
+    public int select(TableName tableName, byte[] row, RegionLocateType locateType) {
+      return RegionInfo.DEFAULT_REPLICA_ID;
+    }
+  }
+
+  // An exception which tells that the region is still on the server keeps the whole cache.
+  @Test
+  public void testNonMetaClearingExceptionFromFailedServerKeepsLocations() throws Exception {
+    TableName table = tableNameWithSuffix("-non-clearing");
+    createSplitTable(table);
+    try (Connection connection = ConnectionFactory.createConnection(TEST_UTIL.getConfiguration())) {
+      ConnectionImplementation conn = (ConnectionImplementation) connection;
+      List<HRegionLocation> cached = cacheAllLocations(conn, table).get(table);
+      HRegionLocation trigger = cached.get(0);
+      HRegionLocation sibling =
+        cached.stream().filter(location -> trigger.getServerName().equals(location.getServerName()))
+          .filter(location -> !trigger.getRegion().equals(location.getRegion())).findFirst().get();
+      conn.getFailedServers().addToFailedServers(trigger.getServerName().getAddress(),
+        new CallTimeoutException("test failed server"));
+
+      conn.updateCachedLocations(table, trigger.getRegion().getRegionName(),
+        trigger.getRegion().getStartKey(), new CallQueueTooBigException(), trigger.getServerName());
+
+      assertNotNull(conn.getCachedLocation(table, trigger.getRegion().getStartKey()));
+      assertNotNull(conn.getCachedLocation(table, sibling.getRegion().getStartKey()));
+    } finally {
+      TEST_UTIL.deleteTableIfAny(table);
+    }
+  }
+
+  // AsyncRequestFutureImpl passes null when a whole multi request fails.
+  @Test
+  public void testNullExceptionFromFailedServerClearsAllLocations() throws Exception {
+    TableName table = tableNameWithSuffix("-null-error");
+    createSplitTable(table);
+    try (Connection connection = ConnectionFactory.createConnection(TEST_UTIL.getConfiguration())) {
+      ConnectionImplementation conn = (ConnectionImplementation) connection;
+      List<HRegionLocation> cached = cacheAllLocations(conn, table).get(table);
+      HRegionLocation trigger = cached.get(0);
+      HRegionLocation sibling =
+        cached.stream().filter(location -> trigger.getServerName().equals(location.getServerName()))
+          .filter(location -> !trigger.getRegion().equals(location.getRegion())).findFirst().get();
+      conn.getFailedServers().addToFailedServers(trigger.getServerName().getAddress(),
+        new CallTimeoutException("test failed server"));
+
+      conn.updateCachedLocations(table, trigger.getRegion().getRegionName(),
+        trigger.getRegion().getStartKey(), null, trigger.getServerName());
+
+      assertNull(conn.getCachedLocation(table, trigger.getRegion().getStartKey()));
+      assertNull(conn.getCachedLocation(table, sibling.getRegion().getStartKey()));
+    } finally {
+      TEST_UTIL.deleteTableIfAny(table);
+    }
+  }
+
+  // Only the first failure in a failed server window clears the whole server.
+  @Test
+  public void testSecondFailureInSameWindowRemovesTriggeringRegionOnly() throws Exception {
+    TableName table = tableNameWithSuffix("-second");
+    createSplitTable(table);
+    try (Connection connection = ConnectionFactory.createConnection(TEST_UTIL.getConfiguration())) {
+      ConnectionImplementation conn = (ConnectionImplementation) connection;
+      List<HRegionLocation> cached = cacheAllLocations(conn, table).get(table);
+      HRegionLocation trigger = cached.get(0);
+      HRegionLocation sibling =
+        cached.stream().filter(location -> trigger.getServerName().equals(location.getServerName()))
+          .filter(location -> !trigger.getRegion().equals(location.getRegion())).findFirst().get();
+      conn.getFailedServers().addToFailedServers(trigger.getServerName().getAddress(),
+        new CallTimeoutException("test failed server"));
+
+      Throwable error = new CallTimeoutException("test failed server");
+      conn.updateCachedLocations(table, trigger.getRegion().getRegionName(),
+        trigger.getRegion().getStartKey(), error, trigger.getServerName());
+      assertNull(conn.getCachedLocation(table, sibling.getRegion().getStartKey()));
+      cacheAllLocations(conn, table);
+
+      conn.updateCachedLocations(table, trigger.getRegion().getRegionName(),
+        trigger.getRegion().getStartKey(), error, trigger.getServerName());
+
+      assertNull(conn.getCachedLocation(table, trigger.getRegion().getStartKey()));
+      assertNotNull(conn.getCachedLocation(table, sibling.getRegion().getStartKey()));
+    } finally {
+      TEST_UTIL.deleteTableIfAny(table);
+    }
+  }
+
+  // A server which is not in FailedServers: only the triggering location is removed.
+  @Test
+  public void testHealthyServerDoesNotClearAllCachedLocations() throws Exception {
+    TableName table = tableNameWithSuffix("-healthy");
+    createSplitTable(table);
+    try (Connection connection = ConnectionFactory.createConnection(TEST_UTIL.getConfiguration())) {
+      ConnectionImplementation conn = (ConnectionImplementation) connection;
+      List<HRegionLocation> cached = cacheAllLocations(conn, table).get(table);
+      HRegionLocation trigger = cached.get(0);
+      HRegionLocation sibling = findSibling(cached, trigger);
+
+      conn.updateCachedLocations(table, trigger.getRegion().getRegionName(),
+        trigger.getRegion().getStartKey(), new CallTimeoutException("test healthy server"),
+        trigger.getServerName());
+
+      assertNull(conn.getCachedLocation(table, trigger.getRegion().getStartKey()));
+      assertNotNull(conn.getCachedLocation(table, sibling.getRegion().getStartKey()));
+    } finally {
+      TEST_UTIL.deleteTableIfAny(table);
+    }
+  }
+
+  private TableName tableNameWithSuffix(String suffix) {
+    return TableName.valueOf(tableNameExt.getTableName().getNameAsString() + suffix);
+  }
+
+  private static void createSplitTable(TableName table) throws IOException {
+    byte[][] splitKeys =
+      IntStream.rangeClosed(1, 8).mapToObj(i -> Bytes.toBytes("row" + i)).toArray(byte[][]::new);
+    TEST_UTIL.createTable(table, FAM_NAM, splitKeys).close();
+  }
+
+  private static HRegionLocation findSibling(List<HRegionLocation> locations,
+    HRegionLocation trigger) {
+    return locations.stream()
+      .filter(location -> trigger.getServerName().equals(location.getServerName()))
+      .filter(location -> !trigger.getRegion().equals(location.getRegion())).findFirst().get();
+  }
+
+  private static Map<TableName, List<HRegionLocation>>
+    cacheAllLocations(ConnectionImplementation conn, TableName... tableNames) throws IOException {
+    Map<TableName, List<HRegionLocation>> cached = new LinkedHashMap<>();
+    for (TableName tableName : tableNames) {
+      try (RegionLocator locator = conn.getRegionLocator(tableName)) {
+        List<HRegionLocation> locations = locator.getAllRegionLocations();
+        cached.put(tableName, locations);
+        for (HRegionLocation location : locations) {
+          assertNotNull(conn.getCachedLocation(tableName, location.getRegion().getStartKey()));
+        }
+      }
+    }
+    return cached;
   }
 }

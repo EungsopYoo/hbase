@@ -21,23 +21,28 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.DoNotRetryIOException;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.RegionLocations;
+import org.apache.hadoop.hbase.security.User;
 import org.apache.hadoop.hbase.testclassification.ClientTests;
 import org.apache.hadoop.hbase.testclassification.SmallTests;
 import org.apache.hadoop.hbase.util.FutureUtils;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+
+import org.apache.hbase.thirdparty.com.google.common.io.Closeables;
 
 @Tag(ClientTests.TAG)
 @Tag(SmallTests.TAG)
 public class TestAsyncMetaRegionLocatorFailFast {
 
   private static Configuration CONF = HBaseConfiguration.create();
-
+  private static AsyncConnectionImpl CONN;
   private static AsyncMetaRegionLocator LOCATOR;
 
   private static final class FaultyConnectionRegistry extends DoNothingConnectionRegistry {
@@ -53,8 +58,16 @@ public class TestAsyncMetaRegionLocatorFailFast {
   }
 
   @BeforeAll
-  public static void setUp() {
-    LOCATOR = new AsyncMetaRegionLocator(new FaultyConnectionRegistry(CONF));
+  public static void setUp() throws IOException, ExecutionException, InterruptedException {
+    FaultyConnectionRegistry registry = new FaultyConnectionRegistry(CONF);
+    CONN =
+      new AsyncConnectionImpl(CONF, registry, registry.getClusterId().get(), User.getCurrent());
+    LOCATOR = new AsyncMetaRegionLocator(CONN);
+  }
+
+  @AfterAll
+  public static void tearDown() throws Exception {
+    Closeables.close(CONN, true);
   }
 
   @Test
