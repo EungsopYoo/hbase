@@ -1357,6 +1357,87 @@ public class TestConnectionImplementation {
     }
   }
 
+  // An exception which tells that the region is still on the server keeps the whole cache.
+  @Test
+  public void testNonMetaClearingExceptionFromFailedServerKeepsLocations() throws Exception {
+    TableName table = tableNameWithSuffix("-non-clearing");
+    createSplitTable(table);
+    try (Connection connection = ConnectionFactory.createConnection(TEST_UTIL.getConfiguration())) {
+      ConnectionImplementation conn = (ConnectionImplementation) connection;
+      List<HRegionLocation> cached = cacheAllLocations(conn, table).get(table);
+      HRegionLocation trigger = cached.get(0);
+      HRegionLocation sibling =
+        cached.stream().filter(location -> trigger.getServerName().equals(location.getServerName()))
+          .filter(location -> !trigger.getRegion().equals(location.getRegion())).findFirst().get();
+      conn.getFailedServers().addToFailedServers(trigger.getServerName().getAddress(),
+        new CallTimeoutException("test failed server"));
+
+      conn.updateCachedLocations(table, trigger.getRegion().getRegionName(),
+        trigger.getRegion().getStartKey(), new CallQueueTooBigException(), trigger.getServerName());
+
+      assertNotNull(conn.getCachedLocation(table, trigger.getRegion().getStartKey()));
+      assertNotNull(conn.getCachedLocation(table, sibling.getRegion().getStartKey()));
+    } finally {
+      TEST_UTIL.deleteTableIfAny(table);
+    }
+  }
+
+  // AsyncRequestFutureImpl passes null when a whole multi request fails.
+  @Test
+  public void testNullExceptionFromFailedServerClearsAllLocations() throws Exception {
+    TableName table = tableNameWithSuffix("-null-error");
+    createSplitTable(table);
+    try (Connection connection = ConnectionFactory.createConnection(TEST_UTIL.getConfiguration())) {
+      ConnectionImplementation conn = (ConnectionImplementation) connection;
+      List<HRegionLocation> cached = cacheAllLocations(conn, table).get(table);
+      HRegionLocation trigger = cached.get(0);
+      HRegionLocation sibling =
+        cached.stream().filter(location -> trigger.getServerName().equals(location.getServerName()))
+          .filter(location -> !trigger.getRegion().equals(location.getRegion())).findFirst().get();
+      conn.getFailedServers().addToFailedServers(trigger.getServerName().getAddress(),
+        new CallTimeoutException("test failed server"));
+
+      conn.updateCachedLocations(table, trigger.getRegion().getRegionName(),
+        trigger.getRegion().getStartKey(), null, trigger.getServerName());
+
+      assertNull(conn.getCachedLocation(table, trigger.getRegion().getStartKey()));
+      assertNull(conn.getCachedLocation(table, sibling.getRegion().getStartKey()));
+    } finally {
+      TEST_UTIL.deleteTableIfAny(table);
+    }
+  }
+
+  // Only the first failure in a failed server window clears the whole server.
+  @Test
+  public void testSecondFailureInSameWindowRemovesTriggeringRegionOnly() throws Exception {
+    TableName table = tableNameWithSuffix("-second");
+    createSplitTable(table);
+    try (Connection connection = ConnectionFactory.createConnection(TEST_UTIL.getConfiguration())) {
+      ConnectionImplementation conn = (ConnectionImplementation) connection;
+      List<HRegionLocation> cached = cacheAllLocations(conn, table).get(table);
+      HRegionLocation trigger = cached.get(0);
+      HRegionLocation sibling =
+        cached.stream().filter(location -> trigger.getServerName().equals(location.getServerName()))
+          .filter(location -> !trigger.getRegion().equals(location.getRegion())).findFirst().get();
+      conn.getFailedServers().addToFailedServers(trigger.getServerName().getAddress(),
+        new CallTimeoutException("test failed server"));
+
+      Throwable error = new CallTimeoutException("test failed server");
+      conn.updateCachedLocations(table, trigger.getRegion().getRegionName(),
+        trigger.getRegion().getStartKey(), error, trigger.getServerName());
+      assertNull(conn.getCachedLocation(table, sibling.getRegion().getStartKey()));
+      cacheAllLocations(conn, table);
+
+      conn.updateCachedLocations(table, trigger.getRegion().getRegionName(),
+        trigger.getRegion().getStartKey(), error, trigger.getServerName());
+
+      assertNull(conn.getCachedLocation(table, trigger.getRegion().getStartKey()));
+      assertNotNull(conn.getCachedLocation(table, sibling.getRegion().getStartKey()));
+    } finally {
+      TEST_UTIL.deleteTableIfAny(table);
+    }
+  }
+
   // A server which is not in FailedServers: only the triggering location is removed.
   @Test
   public void testHealthyServerDoesNotClearAllCachedLocations() throws Exception {

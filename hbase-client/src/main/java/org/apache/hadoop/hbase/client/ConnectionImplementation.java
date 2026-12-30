@@ -2070,7 +2070,9 @@ public class ConnectionImplementation implements ClusterConnection, Closeable {
   /**
    * Update the location with the new value (if the exception is a RegionMovedException) or delete
    * it from the cache. Does nothing if we can be sure from the exception that the location is still
-   * accurate, or if the cache has already been updated.
+   * accurate, or if the cache has already been updated. If the source is in {@link FailedServers},
+   * all the cached locations of the source are removed instead, once per failed server window, even
+   * if the location of this region has already been updated.
    * @param exception an object (to simplify user code) on which we will try to find a nested or
    *                  wrapped or both RegionMovedException
    * @param source    server that is the source of the location update.
