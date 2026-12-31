@@ -102,4 +102,10 @@ Configurations that support dynamic change
 | hfile.block.cache.size                                                 |
 | hfile.block.cache.memory.size                                          |
 
-The memstore and block cache sizes only change on a RegionServer whose heap memory tuner is off, which is the default. When the memstore limit is lowered, the server first flushes in the background, and lowers the limit after the memstore usage has dropped below it. Invalid sizes are logged and ignored.
+The memstore and block cache sizes change on a RegionServer under these conditions:
+
+- The heap memory tuner is off, which is the default.
+- The server started with a block cache, and `hbase.regionserver.heapmemory.tuner.period` is positive. The same chore applies the change.
+- Only on-heap sizes change. With an off-heap memstore, the limit and the lower limit of its off-heap part stay as they are until the next restart.
+
+When the memstore limit is lowered, the server first flushes in the background, and lowers the limit after the memstore usage has dropped below it. Invalid sizes are logged and ignored.

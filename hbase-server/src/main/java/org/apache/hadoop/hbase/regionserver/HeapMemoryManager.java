@@ -107,8 +107,9 @@ public class HeapMemoryManager implements ConfigurationObserver {
 
   // The sizes in use. Guarded by itself.
   private final HeapSizes currentSizes;
-  // Guarded by currentSizes
-  private long lastWaitLogTime = 0;
+  // When waiting for the memstore usage to drop was logged last, 0 when not waiting. Guarded by
+  // currentSizes.
+  private long waitLogTime = 0;
   // The sizes last taken from the configuration
   private volatile HeapSizes targetSizes;
 
@@ -245,6 +246,10 @@ public class HeapMemoryManager implements ConfigurationObserver {
         return;
       }
       MemorySizeUtil.validateOnlineHeapMemoryChange(conf);
+      if (newSizes.memStoreLowMark <= 0) {
+        // The deprecated key of the lower limit is not checked above
+        throw new IllegalArgumentException("The memstore low mark must be positive: " + newSizes);
+      }
     } catch (RuntimeException e) {
       LOG.warn("Ignoring invalid heap memory sizes, keeping {}. Fix the configuration before the "
         + "next restart of this server.", targetSizes, e);
@@ -252,6 +257,12 @@ public class HeapMemoryManager implements ConfigurationObserver {
     }
     if (tunerOn) {
       LOG.warn("Ignoring new heap memory sizes {}, because the heap memory tuner is on", newSizes);
+      return;
+    }
+    if (heapMemTunerChore != null && !heapMemTunerChore.isScheduled()) {
+      LOG.warn(
+        "Ignoring new heap memory sizes {}, because the chore to apply them is disabled by {}",
+        newSizes, HBASE_RS_HEAP_MEMORY_TUNER_PERIOD);
       return;
     }
     LOG.info("Changing heap memory sizes from {} to {}", targetSizes, newSizes);
@@ -272,6 +283,7 @@ public class HeapMemoryManager implements ConfigurationObserver {
     synchronized (currentSizes) {
       HeapSizes target = targetSizes;
       if (currentSizes.sameAs(target)) {
+        waitLogTime = 0;
         return false;
       }
       if (target.blockCache < currentSizes.blockCache) {
@@ -287,8 +299,12 @@ public class HeapMemoryManager implements ConfigurationObserver {
         long usage = regionServerAccounting.getGlobalMemStoreHeapSize();
         if (usage >= enough) {
           long now = EnvironmentEdgeManager.currentTime();
-          if (now - lastWaitLogTime >= WAIT_LOG_INTERVAL_MS) {
-            lastWaitLogTime = now;
+          if (waitLogTime == 0) {
+            waitLogTime = now;
+            LOG.info("Memstore uses {} bytes, flushing to less than {} to lower its limit to {}",
+              usage, enough, target.memStoreLimit);
+          } else if (now - waitLogTime >= WAIT_LOG_INTERVAL_MS) {
+            waitLogTime = now;
             LOG.warn("Memstore uses {} bytes, waiting for less than {} to lower its limit to {}",
               usage, enough, target.memStoreLimit);
           }
@@ -298,16 +314,23 @@ public class HeapMemoryManager implements ConfigurationObserver {
       if (limitChanged || target.memStoreLowMark != currentSizes.memStoreLowMark) {
         resizeMemStore(target.memStoreLimit, target.memStoreLowMark);
       }
-      if (target.blockCache > currentSizes.blockCache) {
-        resizeBlockCache(target.blockCache);
-      }
+      waitLogTime = 0;
       if (limitChanged) {
         for (HeapMemoryTuneObserver observer : tuneObservers) {
           observer.onHeapMemoryTune(target.memStoreLimit, target.blockCache);
         }
       }
+      if (target.blockCache > currentSizes.blockCache) {
+        resizeBlockCache(target.blockCache);
+      }
       LOG.info("Changed heap memory sizes to {}", target);
       return false;
+    }
+  }
+
+  private boolean hasNewTargetSizes() {
+    synchronized (currentSizes) {
+      return !currentSizes.sameAs(targetSizes);
     }
   }
 
@@ -399,6 +422,15 @@ public class HeapMemoryManager implements ConfigurationObserver {
         HBASE_RS_HEAP_MEMORY_TUNER_CLASS, DefaultHeapMemoryTuner.class, HeapMemoryTuner.class);
       heapMemTuner = ReflectionUtils.newInstance(tunerKlass, server.getConfiguration());
       tunerContext.setOffheapMemStore(regionServerAccounting.isOffheap());
+    }
+
+    @Override
+    protected boolean initialChore() {
+      // An online change can trigger the first run already
+      if (hasNewTargetSizes()) {
+        chore();
+      }
+      return true;
     }
 
     @Override

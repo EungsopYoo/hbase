@@ -29,6 +29,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.hbase.ChoreService;
@@ -36,6 +38,7 @@ import org.apache.hadoop.hbase.CoordinatedStateManager;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.HBaseTestingUtil;
 import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.ScheduledChore;
 import org.apache.hadoop.hbase.Server;
 import org.apache.hadoop.hbase.ServerName;
 import org.apache.hadoop.hbase.Waiter;
@@ -58,6 +61,8 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+
+import org.apache.hbase.thirdparty.com.google.common.util.concurrent.Uninterruptibles;
 
 @Tag(RegionServerTests.TAG)
 @Tag(MediumTests.TAG)
@@ -612,6 +617,11 @@ public class TestHeapMemoryManager {
     final HeapMemoryManager manager;
 
     OnlineResizeFixture() {
+      this(HeapMemoryManager.HBASE_RS_HEAP_MEMORY_TUNER_DEFAULT_PERIOD);
+    }
+
+    OnlineResizeFixture(int chorePeriod) {
+      conf.setInt(HeapMemoryManager.HBASE_RS_HEAP_MEMORY_TUNER_PERIOD, chorePeriod);
       conf.setFloat(HConstants.HFILE_BLOCK_CACHE_SIZE_KEY, 0.4f);
       conf.setFloat(MemorySizeUtil.MEMSTORE_SIZE_KEY, 0.4f);
       flusher.memstoreLowMark = lowMark(0.4f);
@@ -684,12 +694,17 @@ public class TestHeapMemoryManager {
     f.accounting.setTestMemstoreSize(heap(0.35f));
     f.conf.setFloat(MemorySizeUtil.MEMSTORE_SIZE_KEY, 0.2f);
     f.conf.setFloat(HConstants.HFILE_BLOCK_CACHE_SIZE_KEY, 0.6f);
+    // The observers release pooled chunks, which has to come before the block cache grows, too
+    AtomicLong blockCacheSizeAtTune = new AtomicLong();
+    f.manager.registerTuneObserver(
+      (memstoreSize, blockCacheSize) -> blockCacheSizeAtTune.set(f.blockCache.maxSize));
     assertTrue(f.reload());
     f.assertSizes(0.4f, 0.4f, 0.2f);
 
     f.accounting.setTestMemstoreSize(0);
     assertFalse(f.manager.applyTargetSizes());
     f.assertSizes(0.6f, 0.2f, 0.2f);
+    assertEquals(heap(0.4f), blockCacheSizeAtTune.get());
   }
 
   @Test
@@ -734,7 +749,10 @@ public class TestHeapMemoryManager {
     "hbase.regionserver.global.memstore.size, NaN", "hbase.regionserver.global.memstore.size, abc",
     "hbase.regionserver.global.memstore.memory.size, 9000000000000000",
     "hbase.regionserver.global.memstore.size.lower.limit, 1.5",
-    "hbase.regionserver.global.memstore.size.lower.limit, 0", "hfile.block.cache.size, 1.5",
+    "hbase.regionserver.global.memstore.size.lower.limit, 0",
+    "hbase.regionserver.global.memstore.lowerLimit, 0",
+    "hbase.regionserver.global.memstore.lowerLimit, -0.1",
+    "hbase.regionserver.global.memstore.lowerLimit, NaN", "hfile.block.cache.size, 1.5",
     "hfile.block.cache.size, 0",
     // small enough to be taken as disabled
     "hfile.block.cache.size, 0.00005", "hfile.block.cache.size, -0.1",
@@ -788,6 +806,56 @@ public class TestHeapMemoryManager {
     assertFalse(manager.applyTargetSizes());
     assertEquals(heap(0.4f), blockCache.maxSize);
     assertEquals(heap(0.4f), flusher.memstoreSize);
+  }
+
+  /** The first run of a chore is special. It must not swallow a change that came before it. */
+  @Test
+  public void testOnlineChangeBeforeFirstRunOfChore() throws Exception {
+    OnlineResizeFixture f = new OnlineResizeFixture();
+    ChoreService choreService = new ChoreService("TEST_SERVER_NAME");
+    CountDownLatch blockerRuns = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    try {
+      // Occupy the only thread of the service
+      choreService
+        .scheduleChore(new ScheduledChore("blocker", new RegionServerStub(f.conf), 60000) {
+          @Override
+          protected boolean initialChore() {
+            blockerRuns.countDown();
+            Uninterruptibles.awaitUninterruptibly(release);
+            return true;
+          }
+
+          @Override
+          protected void chore() {
+          }
+        });
+      blockerRuns.await();
+      f.manager.start(choreService);
+      f.conf.setFloat(HConstants.HFILE_BLOCK_CACHE_SIZE_KEY, 0.2f);
+      f.manager.onConfigurationChange(f.conf);
+      release.countDown();
+      UTIL.waitFor(10000, () -> f.blockCache.maxSize == heap(0.2f));
+    } finally {
+      release.countDown();
+      choreService.shutdown();
+    }
+  }
+
+  /** Without the chore nothing would apply the change, so it must not be taken over silently. */
+  @Test
+  public void testOnlineChangeIsIgnoredWhenChoreIsDisabled() {
+    OnlineResizeFixture f = new OnlineResizeFixture(0);
+    ChoreService choreService = new ChoreService("TEST_SERVER_NAME");
+    try {
+      f.manager.start(choreService);
+      f.conf.setFloat(HConstants.HFILE_BLOCK_CACHE_SIZE_KEY, 0.2f);
+      f.manager.onConfigurationChange(f.conf);
+      assertFalse(f.manager.applyTargetSizes());
+      f.assertSizes(0.4f, 0.4f, 0.4f);
+    } finally {
+      choreService.shutdown();
+    }
   }
 
   @Test
