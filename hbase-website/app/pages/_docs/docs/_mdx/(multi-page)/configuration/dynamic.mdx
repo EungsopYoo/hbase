@@ -96,3 +96,10 @@ Configurations that support dynamic change
 | hbase.master.regions.recovery.check.interval                           |
 | hbase.regions.recovery.store.file.ref.count                            |
 | hbase.rsgroup.fallback.enable                                          |
+| hbase.regionserver.global.memstore.size                                |
+| hbase.regionserver.global.memstore.memory.size                         |
+| hbase.regionserver.global.memstore.size.lower.limit                    |
+| hfile.block.cache.size                                                 |
+| hfile.block.cache.memory.size                                          |
+
+The memstore and block cache sizes only change on a RegionServer whose heap memory tuner is off, which is the default. When the memstore limit is lowered, the server first flushes in the background, and lowers the limit after the memstore usage has dropped below it. Invalid sizes are logged and ignored.

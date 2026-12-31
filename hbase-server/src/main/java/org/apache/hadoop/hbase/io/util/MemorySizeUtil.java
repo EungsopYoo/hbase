@@ -86,6 +86,38 @@ public class MemorySizeUtil {
   }
 
   /**
+   * Checks the memstore and block cache sizes more strictly than at startup, where some values out
+   * of range are replaced by the defaults. A running server should keep its sizes instead.
+   * @throws RuntimeException if a size is not valid
+   */
+  public static void validateOnlineHeapMemoryChange(Configuration conf) {
+    MemoryUsage usage = safeGetHeapMemoryUsage();
+    long memStoreSizeInBytes = getMemstoreSizeInBytes(conf);
+    if (memStoreSizeInBytes > 0 && usage != null) {
+      checkFraction(MEMSTORE_MEMORY_SIZE_KEY, (float) memStoreSizeInBytes / usage.getMax(),
+        MEMSTORE_HEAP_MAX_FRACTION);
+    } else {
+      checkFraction(MEMSTORE_SIZE_KEY, conf.getFloat(MEMSTORE_SIZE_KEY,
+        conf.getFloat(MEMSTORE_SIZE_OLD_KEY, DEFAULT_MEMSTORE_SIZE)), MEMSTORE_HEAP_MAX_FRACTION);
+    }
+    checkFraction(MEMSTORE_SIZE_LOWER_LIMIT_KEY,
+      conf.getFloat(MEMSTORE_SIZE_LOWER_LIMIT_KEY, DEFAULT_MEMSTORE_SIZE_LOWER_LIMIT), 1.0f);
+    checkFraction(HConstants.HFILE_BLOCK_CACHE_SIZE_KEY, getBlockCacheHeapPercent(conf), 1.0f);
+    if (getOnHeapCacheSize(conf) <= 0) {
+      throw new IllegalArgumentException("The block cache can not be disabled online");
+    }
+    validateRegionServerHeapMemoryAllocation(conf);
+  }
+
+  private static void checkFraction(String key, float fraction, float max) {
+    // Negated so that NaN is rejected too
+    if (!(fraction > 0 && fraction <= max)) {
+      throw new IllegalArgumentException(
+        key + " gives a fraction of " + fraction + ", which is not in the range (0, " + max + "]");
+    }
+  }
+
+  /**
    * Validates that heap allocations for MemStore and block cache do not exceed the allowed limit,
    * ensuring enough free heap remains for other RegionServer tasks.
    * @param conf the configuration to validate
