@@ -313,7 +313,7 @@ public class ChunkCreator {
   private class MemStoreChunkPool implements HeapMemoryTuneObserver {
     private final int chunkSize;
     private final ChunkType chunkType;
-    private int maxCount;
+    private volatile int maxCount;
 
     // A queue of reclaimed chunks
     private final BlockingQueue<Chunk> reclaimedChunks;
@@ -394,8 +394,17 @@ public class ChunkCreator {
       } else {
         // remove the chunk (that is not going to pool)
         // though it is initially from the pool or not
-        ChunkCreator.this.removeChunk(c.getId());
+        releaseChunk(c);
       }
+    }
+
+    /**
+     * Drops a chunk of this pool. It can only be garbage collected when it is not mapped any more,
+     * and only be replaced by a new one when it is not counted any more.
+     */
+    private void releaseChunk(Chunk c) {
+      ChunkCreator.this.removeChunk(c.getId());
+      chunkCount.decrementAndGet();
     }
 
     private class StatisticsThread extends Thread {
@@ -452,7 +461,12 @@ public class ChunkCreator {
           if (this.reclaimedChunks.size() > newMaxCount) {
             synchronized (this) {
               while (this.reclaimedChunks.size() > newMaxCount) {
-                this.reclaimedChunks.poll();
+                Chunk chunk = this.reclaimedChunks.poll();
+                if (chunk == null) {
+                  // taken by the memstores in the meantime
+                  break;
+                }
+                releaseChunk(chunk);
               }
             }
           }
