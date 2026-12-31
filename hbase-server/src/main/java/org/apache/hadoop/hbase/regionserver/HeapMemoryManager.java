@@ -435,7 +435,7 @@ public class HeapMemoryManager implements ConfigurationObserver {
 
     @Override
     protected void chore() {
-      // Even when heap occupancy is high, as an operator may shrink them to bring it down
+      // Do this even when heap occupancy is high. The operator may want to bring it down.
       boolean resizing = applyTargetSizes();
       // Sample heap occupancy
       final MemoryUsage usage = MemorySizeUtil.safeGetHeapMemoryUsage();

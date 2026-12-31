@@ -122,10 +122,6 @@ public class RegionServerAccounting {
     return this.globalMemStoreLimitLowMark;
   }
 
-  float getGlobalMemStoreLimitLowMarkPercent() {
-    return this.globalMemStoreLimitLowMarkPercent;
-  }
-
   /** Returns the global Memstore data size in the RegionServer */
   public long getGlobalMemStoreDataSize() {
     return globalMemStoreDataSize.sum();
